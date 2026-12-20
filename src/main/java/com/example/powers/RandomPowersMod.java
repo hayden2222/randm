@@ -48,7 +48,6 @@ import net.minecraft.world.InteractionResult;
 import net.minecraft.world.effect.MobEffect;
 import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.effect.MobEffects;
-import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.ai.attributes.Attribute;
@@ -257,8 +256,9 @@ public class RandomPowersMod implements ModInitializer {
         ServerLivingEntityEvents.ALLOW_DAMAGE.register((entity, source, amount) -> {
             if (!(entity instanceof ServerPlayer sp)) return true;
             if (powerIdOf(sp).equals("gojo") && source.getDirectEntity() != null) {
-                EntityType<?> type = source.getDirectEntity().getType();
-                if (type == EntityType.ARROW || type == EntityType.SPECTRAL_ARROW) return false;
+                // Infinity: arrows never land. (Matched by entity id so it works across versions.)
+                String hitBy = source.getDirectEntity().getType().toString();
+                if (hitBy.endsWith(".arrow") || hitBy.endsWith(".spectral_arrow")) return false;
             }
             switch (powerIdOf(sp)) {
                 case "hulk" -> fx(sp, MobEffects.STRENGTH, 6, 2);
