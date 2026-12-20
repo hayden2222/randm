@@ -29,6 +29,8 @@ import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
 import net.fabricmc.fabric.api.entity.event.v1.ServerLivingEntityEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.fabricmc.fabric.api.event.player.AttackEntityCallback;
+import net.fabricmc.fabric.api.event.player.UseBlockCallback;
+import net.fabricmc.fabric.api.event.player.UseItemCallback;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.commands.CommandSourceStack;
@@ -39,6 +41,9 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.game.ClientboundSetEquipmentPacket;
+import net.minecraft.network.protocol.game.ClientboundSetSubtitleTextPacket;
+import net.minecraft.network.protocol.game.ClientboundSetTitleTextPacket;
+import net.minecraft.network.protocol.game.ClientboundSetTitlesAnimationPacket;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
@@ -122,6 +127,8 @@ public class RandomPowersMod implements ModInitializer {
     /** Gojo: players hit by Blue (uuid -> mark expires at). A death while marked means a Nether respawn. */
     private final Map<UUID, Long> blueMarks = new HashMap<>();
     private final Set<UUID> pendingNether = new HashSet<>();
+    /** Join popup: uuid -> {seconds left before showing, 1 if returning}. */
+    private final Map<UUID, int[]> pendingTitle = new HashMap<>();
     private final Map<UUID, Long> redNextUse = new HashMap<>();
     private final Set<UUID> pendingEnd = new HashSet<>();
     private final Map<UUID, State> states = new HashMap<>();
@@ -162,6 +169,7 @@ public class RandomPowersMod implements ModInitializer {
             applyBody(player, power);
             passiveTick(player, power);
             announce(player, power, returning);
+            pendingTitle.put(player.getUUID(), new int[] {3, returning ? 1 : 0});
             if (!returning) onNewPower(player, power, server);
             refreshHiddenArmor(server);
             server.getPlayerList().broadcastSystemMessage(Component.literal(
@@ -178,6 +186,12 @@ public class RandomPowersMod implements ModInitializer {
             for (ServerPlayer p : new ArrayList<>(server.getPlayerList().getPlayers())) {
                 if (p.isAlive() && pendingEnd.remove(p.getUUID())) sendToOuterEnd(p, server);
                 if (p.isAlive() && pendingNether.remove(p.getUUID())) sendToNether(p, server);
+                int[] titleWait = pendingTitle.get(p.getUUID());
+                if (titleWait != null && p.isAlive() && --titleWait[0] <= 0) {
+                    pendingTitle.remove(p.getUUID());
+                    Power shown = powers.get(powerIdOf(p));
+                    if (shown != null) showTitle(p, shown, titleWait[1] == 1);
+                }
                 State state = states.get(p.getUUID());
                 if (state == null) continue;
                 Power power = powers.get(state.powerId);
@@ -203,6 +217,10 @@ public class RandomPowersMod implements ModInitializer {
                 }
             }
         });
+
+        // Reroll Power core: right-click it to reroll your power.
+        UseItemCallback.EVENT.register((player, world, hand) -> useRerollItem(player, hand));
+        UseBlockCallback.EVENT.register((player, world, hand, hit) -> useRerollItem(player, hand));
 
         // Keep the list of "hidden armor" entities (Ghosts) up to date.
         ServerTickEvents.START_SERVER_TICK.register(this::refreshHiddenArmor);
@@ -482,6 +500,14 @@ public class RandomPowersMod implements ModInitializer {
     }
 
     private int reroll(CommandContext<CommandSourceStack> ctx, ServerPlayer target) {
+        Power power = doReroll(target, ctx.getSource().getServer());
+        ctx.getSource().sendSuccess(() -> Component.literal(
+                "Rerolled " + target.getName().getString() + " into " + power.name()), true);
+        return 1;
+    }
+
+    /** Rerolls a player into a different power. Used by /power reroll and the Reroll Power core. */
+    private Power doReroll(ServerPlayer target, MinecraftServer server) {
         State state = states.computeIfAbsent(target.getUUID(), k -> new State());
         clearEffects(target, state);
         nextUse.remove(target.getUUID());
@@ -489,16 +515,15 @@ public class RandomPowersMod implements ModInitializer {
         state.powerId = randomPower(state.powerId).id();
         save();
         Power power = powers.get(state.powerId);
-        refreshHiddenArmor(ctx.getSource().getServer());
-        resyncArmor(ctx.getSource().getServer(), target);
+        refreshHiddenArmor(server);
+        resyncArmor(server, target);
         apply(target, power);
         applyBody(target, power);
         passiveTick(target, power);
         announce(target, power, false);
-        onNewPower(target, power, ctx.getSource().getServer());
-        ctx.getSource().sendSuccess(() -> Component.literal(
-                "Rerolled " + target.getName().getString() + " into " + power.name()), true);
-        return 1;
+        showTitle(target, power, false);
+        onNewPower(target, power, server);
+        return power;
     }
 
     private int setPower(CommandContext<CommandSourceStack> ctx, ServerPlayer target, String id) {
@@ -519,6 +544,7 @@ public class RandomPowersMod implements ModInitializer {
         applyBody(target, power);
         passiveTick(target, power);
         announce(target, power, false);
+        showTitle(target, power, false);
         onNewPower(target, power, ctx.getSource().getServer());
         ctx.getSource().sendSuccess(() -> Component.literal(
                 "Set " + target.getName().getString() + " to " + power.name()), true);
@@ -1545,6 +1571,43 @@ public class RandomPowersMod implements ModInitializer {
             }
         }
         return base.above();
+    }
+
+    // ------------------------------------------------- screen popup + reroll core
+
+    /** Big title in the middle of the screen showing which power you have. */
+    private static void showTitle(ServerPlayer player, Power power, boolean returning) {
+        boolean special = power.id().equals("dragon") || power.id().equals("timelord");
+        String color = special ? "\u00a7b\u00a7l" : "\u00a76\u00a7l";
+        String sub;
+        if (returning) sub = "\u00a7eYour power";
+        else if (special) sub = "\u00a7a\u00a7lNEW POWER \u00a7b- SPECIAL!";
+        else sub = "\u00a7a\u00a7lNEW POWER";
+        player.connection.send(new ClientboundSetTitlesAnimationPacket(10, 80, 20));
+        player.connection.send(new ClientboundSetSubtitleTextPacket(Component.literal(sub)));
+        player.connection.send(new ClientboundSetTitleTextPacket(Component.literal(color + power.name().toUpperCase())));
+    }
+
+    /** The Reroll Power core is a heavy core that carries a hidden marker from the crafting recipe. */
+    private static boolean isRerollItem(ItemStack stack) {
+        if (!stack.is(Items.HEAVY_CORE)) return false;
+        net.minecraft.world.item.component.CustomData data =
+                stack.get(net.minecraft.core.component.DataComponents.CUSTOM_DATA);
+        return data != null && data.copyTag().contains("reroll_power");
+    }
+
+    private InteractionResult useRerollItem(net.minecraft.world.entity.player.Player player,
+                                            net.minecraft.world.InteractionHand hand) {
+        if (!(player instanceof ServerPlayer sp)) return InteractionResult.PASS;
+        ItemStack stack = sp.getItemInHand(hand);
+        if (!isRerollItem(stack)) return InteractionResult.PASS;
+        MinecraftServer server = ((ServerLevel) sp.level()).getServer();
+        Power power = doReroll(sp, server);
+        stack.shrink(1);
+        server.getPlayerList().broadcastSystemMessage(Component.literal(
+                "\u00a7e" + sp.getName().getString() + " \u00a77cracked a \u00a76Reroll Power \u00a77core and became \u00a76"
+                        + power.name()), false);
+        return InteractionResult.SUCCESS;
     }
 
     // ------------------------------------------------------------ special moves
