@@ -35,6 +35,10 @@ import net.minecraft.world.effect.MobEffect;
 import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.effect.MobEffects;
 import net.minecraft.world.entity.EquipmentSlot;
+import net.minecraft.world.entity.ai.attributes.Attribute;
+import net.minecraft.world.entity.ai.attributes.AttributeModifier;
+import net.minecraft.world.entity.ai.attributes.Attributes;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.item.ItemStack;
 
 /**
@@ -237,12 +241,63 @@ public class RandomPowersMod implements ModInitializer {
     }
 
     private static void apply(ServerPlayer player, Power power) {
-        // ambient=true, visible=false: no particles or HUD clutter
+        // Potion effects are refreshed without particles or HUD clutter.
         for (Holder<MobEffect> effect : power.buffs()) {
             player.addEffect(new MobEffectInstance(effect, 20 * 15, power.buffAmp(), true, false));
         }
         for (Holder<MobEffect> effect : power.debuffs()) {
             player.addEffect(new MobEffectInstance(effect, 20 * 15, power.debuffAmp(), true, false));
+        }
+        applyAttributes(player, power);
+    }
+
+    /** Direct attribute changes make each power affect the player's actual stats. */
+    private static Map<Holder<Attribute>, Double> attributeProfile(String id) {
+        Map<Holder<Attribute>, Double> a = new LinkedHashMap<>();
+        switch (id) {
+            case "speedster" -> { a.put(Attributes.MOVEMENT_SPEED, 0.16); a.put(Attributes.ATTACK_SPEED, 3.0); a.put(Attributes.ATTACK_DAMAGE, -2.0); a.put(Attributes.MAX_HEALTH, -4.0); }
+            case "kangaroo" -> { a.put(Attributes.MOVEMENT_SPEED, 0.08); a.put(Attributes.MAX_HEALTH, 4.0); a.put(Attributes.KNOCKBACK_RESISTANCE, -0.25); a.put(Attributes.ATTACK_DAMAGE, -1.0); }
+            case "tank" -> { a.put(Attributes.MAX_HEALTH, 40.0); a.put(Attributes.ARMOR, 16.0); a.put(Attributes.ARMOR_TOUGHNESS, 8.0); a.put(Attributes.KNOCKBACK_RESISTANCE, 0.8); a.put(Attributes.MOVEMENT_SPEED, -0.055); a.put(Attributes.ATTACK_SPEED, -1.0); }
+            case "cat_eyes" -> { a.put(Attributes.MOVEMENT_SPEED, 0.04); a.put(Attributes.ATTACK_DAMAGE, 3.0); a.put(Attributes.ATTACK_SPEED, 1.5); a.put(Attributes.MAX_HEALTH, -2.0); }
+            case "aquaman" -> { a.put(Attributes.MOVEMENT_SPEED, 0.04); a.put(Attributes.ATTACK_DAMAGE, 5.0); a.put(Attributes.ARMOR, 4.0); a.put(Attributes.MAX_HEALTH, -2.0); }
+            case "fire_walker" -> { a.put(Attributes.ATTACK_DAMAGE, 5.0); a.put(Attributes.MOVEMENT_SPEED, 0.06); a.put(Attributes.ARMOR_TOUGHNESS, 6.0); a.put(Attributes.MAX_HEALTH, -2.0); }
+            case "hulk" -> { a.put(Attributes.ATTACK_DAMAGE, 12.0); a.put(Attributes.MAX_HEALTH, 30.0); a.put(Attributes.ARMOR, 8.0); a.put(Attributes.ATTACK_SPEED, -1.5); a.put(Attributes.MOVEMENT_SPEED, -0.045); }
+            case "wolverine" -> { a.put(Attributes.MAX_HEALTH, 24.0); a.put(Attributes.ARMOR, 8.0); a.put(Attributes.ATTACK_DAMAGE, 5.0); a.put(Attributes.MOVEMENT_SPEED, -0.02); }
+            case "ghost" -> { a.put(Attributes.MOVEMENT_SPEED, 0.10); a.put(Attributes.ATTACK_SPEED, 2.0); a.put(Attributes.ATTACK_DAMAGE, 3.0); a.put(Attributes.MAX_HEALTH, -6.0); a.put(Attributes.ARMOR, -8.0); }
+            case "lucky_charm" -> { a.put(Attributes.ATTACK_DAMAGE, 4.0); a.put(Attributes.MAX_HEALTH, 8.0); a.put(Attributes.MOVEMENT_SPEED, 0.04); a.put(Attributes.ARMOR, -2.0); }
+            case "cheetah" -> { a.put(Attributes.MOVEMENT_SPEED, 0.20); a.put(Attributes.ATTACK_SPEED, 2.0); a.put(Attributes.ATTACK_DAMAGE, -1.0); a.put(Attributes.MAX_HEALTH, -4.0); }
+            case "rabbit" -> { a.put(Attributes.MOVEMENT_SPEED, 0.12); a.put(Attributes.MAX_HEALTH, -4.0); a.put(Attributes.ATTACK_DAMAGE, -2.0); a.put(Attributes.KNOCKBACK_RESISTANCE, -0.3); }
+            case "miner" -> { a.put(Attributes.ATTACK_DAMAGE, 4.0); a.put(Attributes.ARMOR, 6.0); a.put(Attributes.MAX_HEALTH, 8.0); a.put(Attributes.MOVEMENT_SPEED, -0.04); }
+            case "berserker" -> { a.put(Attributes.ATTACK_DAMAGE, 14.0); a.put(Attributes.ATTACK_SPEED, 2.0); a.put(Attributes.MAX_HEALTH, 8.0); a.put(Attributes.ARMOR, -8.0); a.put(Attributes.KNOCKBACK_RESISTANCE, -0.4); }
+            case "turtle" -> { a.put(Attributes.MAX_HEALTH, 30.0); a.put(Attributes.ARMOR, 12.0); a.put(Attributes.ARMOR_TOUGHNESS, 10.0); a.put(Attributes.KNOCKBACK_RESISTANCE, 1.0); a.put(Attributes.MOVEMENT_SPEED, -0.075); a.put(Attributes.ATTACK_SPEED, -1.0); }
+            case "plant" -> { a.put(Attributes.MAX_HEALTH, 20.0); a.put(Attributes.ARMOR, 8.0); a.put(Attributes.ARMOR_TOUGHNESS, 4.0); a.put(Attributes.MOVEMENT_SPEED, -0.09); a.put(Attributes.ATTACK_DAMAGE, -3.0); }
+            case "phoenix" -> { a.put(Attributes.MOVEMENT_SPEED, 0.08); a.put(Attributes.ATTACK_DAMAGE, 6.0); a.put(Attributes.MAX_HEALTH, 12.0); a.put(Attributes.ARMOR, 4.0); }
+            case "merchant" -> { a.put(Attributes.MAX_HEALTH, 12.0); a.put(Attributes.ARMOR, 6.0); a.put(Attributes.ATTACK_DAMAGE, -3.0); a.put(Attributes.ATTACK_SPEED, -0.5); }
+            case "monk" -> { a.put(Attributes.ATTACK_DAMAGE, 5.0); a.put(Attributes.MOVEMENT_SPEED, 0.07); a.put(Attributes.MAX_HEALTH, 12.0); a.put(Attributes.ARMOR, 4.0); }
+            case "sea_lord" -> { a.put(Attributes.ATTACK_DAMAGE, 7.0); a.put(Attributes.MOVEMENT_SPEED, 0.05); a.put(Attributes.MAX_HEALTH, 10.0); a.put(Attributes.ARMOR, 6.0); a.put(Attributes.KNOCKBACK_RESISTANCE, 0.35); }
+        }
+        return a;
+    }
+
+    private static ResourceLocation modifierId(String powerId, Holder<Attribute> attribute) {
+        String path = attribute.unwrapKey().map(key -> key.location().getPath()).orElse("attribute");
+        return ResourceLocation.fromNamespaceAndPath("random_powers", powerId + "_" + path);
+    }
+
+    private static void applyAttributes(ServerPlayer player, Power power) {
+        for (Map.Entry<Holder<Attribute>, Double> entry : attributeProfile(power.id()).entrySet()) {
+            var instance = player.getAttribute(entry.getKey());
+            if (instance == null) continue;
+            ResourceLocation id = modifierId(power.id(), entry.getKey());
+            instance.removeModifier(id);
+            instance.addTransientModifier(new AttributeModifier(id, entry.getValue(), AttributeModifier.Operation.ADD_VALUE));
+        }
+    }
+
+    private static void removeAttributes(ServerPlayer player, Power power) {
+        for (Holder<Attribute> attribute : attributeProfile(power.id()).keySet()) {
+            var instance = player.getAttribute(attribute);
+            if (instance != null) instance.removeModifier(modifierId(power.id(), attribute));
         }
     }
 
@@ -251,6 +306,7 @@ public class RandomPowersMod implements ModInitializer {
         if (old == null) return;
         for (Holder<MobEffect> effect : old.buffs()) player.removeEffect(effect);
         for (Holder<MobEffect> effect : old.debuffs()) player.removeEffect(effect);
+        removeAttributes(player, old);
     }
 
     // ---------------------------------------------------------------- saving
@@ -298,65 +354,116 @@ public class RandomPowersMod implements ModInitializer {
     }
 
     private void registerPowers() {
-        add("Speedster", "You're way faster than everyone.", List.of(MobEffects.SPEED), 2,
-                "Your punches are weak.", List.of(MobEffects.WEAKNESS), 0);
+        // Every power is intentionally overpowered, but comes with a serious drawback.
+        add("Speedster", "Blinding speed and lightning-fast movement.", List.of(MobEffects.SPEED), 5,
+                "Your body struggles to keep up: extreme weakness and constant hunger.",
+                List.of(MobEffects.WEAKNESS, MobEffects.HUNGER), 2);
 
-        add("Kangaroo", "Huge jumps and soft landings.", List.of(MobEffects.JUMP_BOOST, MobEffects.SLOW_FALLING), 3,
-                "All that bouncing makes you starving.", List.of(MobEffects.HUNGER), 1);
+        add("Kangaroo", "Massive jumps, slow falling, and high mobility.",
+                List.of(MobEffects.JUMP_BOOST, MobEffects.SLOW_FALLING, MobEffects.SPEED), 5,
+                "Your legs are exhausted: severe slowness and hunger.",
+                List.of(MobEffects.SLOWNESS, MobEffects.HUNGER), 2);
 
-        add("Tank", "Extra hearts and damage resistance.", List.of(MobEffects.HEALTH_BOOST, MobEffects.RESISTANCE), 2,
-                "You move like a boulder.", List.of(MobEffects.SLOWNESS), 0);
+        add("Tank", "Massive health, extreme resistance, and powerful attacks.",
+                List.of(MobEffects.HEALTH_BOOST, MobEffects.RESISTANCE, MobEffects.STRENGTH), 3,
+                "You're incredibly slow and terrible at mining.",
+                List.of(MobEffects.SLOWNESS, MobEffects.MINING_FATIGUE), 2);
 
-        add("Cat Eyes", "You see perfectly in the dark.", List.of(MobEffects.NIGHT_VISION), 0,
-                "Paws can't hold a pickaxe well.", List.of(MobEffects.MINING_FATIGUE), 0);
+        add("Cat Eyes", "Permanent night vision, speed, and enhanced combat senses.",
+                List.of(MobEffects.NIGHT_VISION, MobEffects.SPEED, MobEffects.STRENGTH), 2,
+                "Bright-light sensitivity leaves you weak and exhausted.",
+                List.of(MobEffects.WEAKNESS), 2);
 
-        add("Aquaman", "Breathe underwater and swim like a dolphin.", List.of(MobEffects.WATER_BREATHING, MobEffects.DOLPHINS_GRACE), 0,
-                "Dry land makes you weak.", List.of(MobEffects.WEAKNESS), 1);
+        add("Aquaman", "Breathe underwater, swim extremely fast, and hit harder.",
+                List.of(MobEffects.WATER_BREATHING, MobEffects.DOLPHINS_GRACE, MobEffects.CONDUIT_POWER,
+                        MobEffects.STRENGTH), 3,
+                "On land you become slow, weak, and constantly hungry.",
+                List.of(MobEffects.SLOWNESS, MobEffects.WEAKNESS, MobEffects.HUNGER), 2);
 
-        add("Fire Walker", "Fire and lava can't hurt you.", List.of(MobEffects.FIRE_RESISTANCE), 0,
-                "Being this hot burns calories.", List.of(MobEffects.HUNGER), 0);
+        add("Fire Walker", "Complete fire protection, strength, and fast movement.",
+                List.of(MobEffects.FIRE_RESISTANCE, MobEffects.STRENGTH, MobEffects.SPEED), 3,
+                "Your body burns through energy and you struggle to work.",
+                List.of(MobEffects.HUNGER, MobEffects.MINING_FATIGUE), 2);
 
-        add("Hulk", "Hit hard and mine fast.", List.of(MobEffects.STRENGTH, MobEffects.HASTE), 1,
-                "HULK HUNGRY. HULK ALWAYS HUNGRY.", List.of(MobEffects.HUNGER), 2);
+        add("Hulk", "Incredible strength, haste, resistance, and extra health.",
+                List.of(MobEffects.STRENGTH, MobEffects.HASTE, MobEffects.RESISTANCE,
+                        MobEffects.HEALTH_BOOST), 3,
+                "You are always starving and move painfully slowly.",
+                List.of(MobEffects.HUNGER, MobEffects.SLOWNESS), 2);
 
-        add("Wolverine", "You heal constantly.", List.of(MobEffects.REGENERATION), 1,
-                "Healing takes all your strength.", List.of(MobEffects.WEAKNESS), 1);
+        add("Wolverine", "Rapid regeneration, extra health, resistance, and strength.",
+                List.of(MobEffects.REGENERATION, MobEffects.HEALTH_BOOST, MobEffects.RESISTANCE,
+                        MobEffects.STRENGTH), 3,
+                "Your healing drains you: weakness, hunger, and mining fatigue.",
+                List.of(MobEffects.WEAKNESS, MobEffects.HUNGER, MobEffects.MINING_FATIGUE), 2);
 
-        add("Ghost", "Nobody can see you, armor slips off so you stay fully invisible.", List.of(MobEffects.INVISIBILITY), 0,
-                "You're haunted by gloom. Your vision keeps fading to dark.", List.of(MobEffects.DARKNESS), 0);
+        add("Ghost", "Full invisibility, speed, night vision, and strength.",
+                List.of(MobEffects.INVISIBILITY, MobEffects.SPEED, MobEffects.NIGHT_VISION,
+                        MobEffects.STRENGTH), 2,
+                "You're haunted by darkness and weakness; armor still slips off.",
+                List.of(MobEffects.DARKNESS, MobEffects.WEAKNESS), 1);
 
-        add("Lucky Charm", "Better loot luck.", List.of(MobEffects.LUCK), 2,
-                "Luck has no time for hard work.", List.of(MobEffects.MINING_FATIGUE), 1);
+        add("Lucky Charm", "Extreme luck, strength, speed, and better survival.",
+                List.of(MobEffects.LUCK, MobEffects.STRENGTH, MobEffects.SPEED,
+                        MobEffects.REGENERATION), 3,
+                "Your luck comes at a cost: severe mining fatigue.",
+                List.of(MobEffects.MINING_FATIGUE), 2);
 
-        // ---- new powers ----
-        add("Cheetah", "Absurdly fast.", List.of(MobEffects.SPEED), 3,
-                "Sprinting burns through your food.", List.of(MobEffects.HUNGER), 1);
+        add("Cheetah", "Ridiculous speed with strength and jump boost.",
+                List.of(MobEffects.SPEED, MobEffects.STRENGTH, MobEffects.JUMP_BOOST), 5,
+                "You burn through food and can barely hit anything accurately.",
+                List.of(MobEffects.HUNGER, MobEffects.WEAKNESS), 2);
 
-        add("Rabbit", "Quick and bouncy.", List.of(MobEffects.SPEED, MobEffects.JUMP_BOOST), 1,
-                "Tiny paws, tiny punches.", List.of(MobEffects.WEAKNESS), 0);
+        add("Rabbit", "Very high speed, huge jumps, and slow falling.",
+                List.of(MobEffects.SPEED, MobEffects.JUMP_BOOST, MobEffects.SLOW_FALLING), 4,
+                "Your tiny frame is fragile: weakness and low resistance.",
+                List.of(MobEffects.WEAKNESS, MobEffects.MINING_FATIGUE), 2);
 
-        add("Miner", "Dig like crazy and see in the dark.", List.of(MobEffects.HASTE, MobEffects.NIGHT_VISION), 2,
-                "Short legs from all those caves.", List.of(MobEffects.SLOWNESS), 0);
+        add("Miner", "Extreme haste, night vision, strength, and resistance.",
+                List.of(MobEffects.HASTE, MobEffects.NIGHT_VISION, MobEffects.STRENGTH,
+                        MobEffects.RESISTANCE), 3,
+                "Cave life has wrecked your legs and appetite.",
+                List.of(MobEffects.SLOWNESS, MobEffects.HUNGER), 2);
 
-        add("Berserker", "Hit like a truck.", List.of(MobEffects.STRENGTH), 2,
-                "Rage blurs your vision.", List.of(MobEffects.NAUSEA), 0);
+        add("Berserker", "Devastating strength, speed, and regeneration.",
+                List.of(MobEffects.STRENGTH, MobEffects.SPEED, MobEffects.REGENERATION), 4,
+                "Your rage makes you clumsy, starving, and slow to mine.",
+                List.of(MobEffects.HUNGER, MobEffects.MINING_FATIGUE), 2);
 
-        add("Turtle", "Very tough and you can breathe underwater.", List.of(MobEffects.RESISTANCE, MobEffects.WATER_BREATHING), 2,
-                "Very, very slow.", List.of(MobEffects.SLOWNESS), 2);
+        add("Turtle", "Huge resistance, extra health, water breathing, and regeneration.",
+                List.of(MobEffects.RESISTANCE, MobEffects.HEALTH_BOOST, MobEffects.WATER_BREATHING,
+                        MobEffects.REGENERATION), 3,
+                "Your shell weighs you down and makes mining difficult.",
+                List.of(MobEffects.SLOWNESS, MobEffects.MINING_FATIGUE), 3);
 
-        add("Plant", "Never hungry, slowly heal.", List.of(MobEffects.SATURATION, MobEffects.REGENERATION), 0,
-                "Frail and floppy.", List.of(MobEffects.WEAKNESS), 1);
+        add("Plant", "Constant regeneration, saturation, resistance, and extra health.",
+                List.of(MobEffects.SATURATION, MobEffects.REGENERATION, MobEffects.RESISTANCE,
+                        MobEffects.HEALTH_BOOST), 2,
+                "You're rooted in place: extreme slowness and weakness.",
+                List.of(MobEffects.SLOWNESS, MobEffects.WEAKNESS), 3);
 
-        add("Phoenix", "Fireproof and you heal.", List.of(MobEffects.FIRE_RESISTANCE, MobEffects.REGENERATION), 0,
-                "Wings are bad at digging.", List.of(MobEffects.MINING_FATIGUE), 0);
+        add("Phoenix", "Fireproof, powerful regeneration, strength, and flight-like mobility.",
+                List.of(MobEffects.FIRE_RESISTANCE, MobEffects.REGENERATION, MobEffects.STRENGTH,
+                        MobEffects.SLOW_FALLING, MobEffects.SPEED), 3,
+                "Your fiery energy leaves you starving and unable to mine properly.",
+                List.of(MobEffects.HUNGER, MobEffects.MINING_FATIGUE), 2);
 
-        add("Merchant", "Villagers give you huge discounts.", List.of(MobEffects.HERO_OF_THE_VILLAGE), 4,
-                "Terrible luck with everything else.", List.of(MobEffects.UNLUCK), 2);
+        add("Merchant", "Huge villager discounts, luck, regeneration, and resistance.",
+                List.of(MobEffects.HERO_OF_THE_VILLAGE, MobEffects.LUCK, MobEffects.REGENERATION,
+                        MobEffects.RESISTANCE), 3,
+                "You're unlucky in combat and too distracted to mine.",
+                List.of(MobEffects.UNLUCK, MobEffects.MINING_FATIGUE), 2);
 
-        add("Monk", "Balanced: a bit stronger, faster and healthier.", List.of(MobEffects.STRENGTH, MobEffects.SPEED, MobEffects.REGENERATION), 0,
-                "Fasting makes you hungry.", List.of(MobEffects.HUNGER), 0);
+        add("Monk", "A powerful all-rounder with strength, speed, regeneration, and resistance.",
+                List.of(MobEffects.STRENGTH, MobEffects.SPEED, MobEffects.REGENERATION,
+                        MobEffects.RESISTANCE, MobEffects.JUMP_BOOST), 2,
+                "Your strict training leaves you hungry, weak, and slow to mine.",
+                List.of(MobEffects.HUNGER, MobEffects.WEAKNESS, MobEffects.MINING_FATIGUE), 2);
 
-        add("Sea Lord", "Conduit power and dolphin speed in water.", List.of(MobEffects.CONDUIT_POWER, MobEffects.DOLPHINS_GRACE), 0,
-                "Landlubbers are weak.", List.of(MobEffects.WEAKNESS), 0);
+        add("Sea Lord", "Conduit power, dolphin speed, water breathing, strength, and resistance.",
+                List.of(MobEffects.CONDUIT_POWER, MobEffects.DOLPHINS_GRACE, MobEffects.WATER_BREATHING,
+                        MobEffects.STRENGTH, MobEffects.RESISTANCE), 3,
+                "Away from water you're weak, slow, and constantly hungry.",
+                List.of(MobEffects.WEAKNESS, MobEffects.SLOWNESS, MobEffects.HUNGER), 2);
     }
 }
