@@ -1,0 +1,19 @@
+{
+	"schemaVersion": 1,
+	"id": "random_powers",
+	"version": "${version}",
+	"name": "Random Powers",
+	"description": "Everyone who joins gets a random power and a matching drawback.",
+	"authors": ["You"],
+	"license": "CC0-1.0",
+	"environment": "*",
+	"entrypoints": {
+		"main": ["com.example.powers.RandomPowersMod"]
+	},
+	"depends": {
+		"fabricloader": ">=0.20.1",
+		"minecraft": "~26.3",
+		"java": ">=25",
+		"fabric-api": "*"
+	}
+}
