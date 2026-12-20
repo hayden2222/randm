@@ -23,7 +23,9 @@ import com.mojang.brigadier.exceptions.CommandSyntaxException;
 
 import net.fabricmc.api.ModInitializer;
 import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
+import net.fabricmc.fabric.api.entity.event.v1.ServerLivingEntityEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
+import net.fabricmc.fabric.api.event.player.AttackEntityCallback;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.commands.CommandSourceStack;
@@ -37,21 +39,26 @@ import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.permissions.Permissions;
+import net.minecraft.world.InteractionResult;
 import net.minecraft.world.effect.MobEffect;
 import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.effect.MobEffects;
 import net.minecraft.world.entity.EquipmentSlot;
+import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.ai.attributes.Attribute;
 import net.minecraft.world.entity.ai.attributes.AttributeInstance;
 import net.minecraft.world.entity.ai.attributes.AttributeModifier;
 import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
 
 /**
  * Server-side only.
  *  - Everyone gets a random power + matching drawback the first time they join.
  *  - Powers are SAVED, so you keep the same power when you rejoin.
  *  - Powers also change your BODY (size, health, jump, reach...) through attributes.
+ *  - Each power has real-life style abilities: passives (fire hits, flying, kill heals...)
+ *    and an active /ability with a cooldown (Phoenix heals people nearby, etc).
  *  - Operators can /power reroll and /power set.
  *  - Ghosts are fully invisible: they can wear armor, but other players never see it
  *    (see mixin/ClientboundSetEquipmentPacketMixin).
@@ -70,6 +77,13 @@ public class RandomPowersMod implements ModInitializer {
 
     private record Body(String text, List<Mod> mods) {}
 
+    @FunctionalInterface
+    private interface Action {
+        void run(ServerPlayer player, MinecraftServer server);
+    }
+
+    private record Ability(String text, int cooldownSeconds, Action action) {}
+
     private static final AttributeModifier.Operation ADD = AttributeModifier.Operation.ADD_VALUE;
     private static final AttributeModifier.Operation MULT = AttributeModifier.Operation.ADD_MULTIPLIED_BASE;
 
@@ -80,6 +94,8 @@ public class RandomPowersMod implements ModInitializer {
     private final Random random = new Random();
     private final Map<String, Power> powers = new LinkedHashMap<>();
     private final Map<String, Body> bodies = new HashMap<>();
+    private final Map<String, Ability> abilities = new HashMap<>();
+    private final Map<UUID, Long> nextUse = new HashMap<>();
     private final Map<UUID, State> states = new HashMap<>();
     private Path saveFile;
     private int tickCounter = 0;
@@ -92,6 +108,7 @@ public class RandomPowersMod implements ModInitializer {
     public void onInitialize() {
         registerPowers();
         registerBodies();
+        registerAbilities();
 
         saveFile = FabricLoader.getInstance().getConfigDir().resolve("random_powers.properties");
         load();
@@ -109,6 +126,7 @@ public class RandomPowersMod implements ModInitializer {
             Power power = powers.get(state.powerId);
             apply(player, power);
             applyBody(player, power);
+            passiveTick(player, power);
             announce(player, power, returning);
             refreshHiddenArmor(server);
             server.getPlayerList().broadcastSystemMessage(Component.literal(
@@ -128,6 +146,7 @@ public class RandomPowersMod implements ModInitializer {
                 Power power = powers.get(state.powerId);
                 if (power == null) continue;
                 applyBody(p, power);
+                passiveTick(p, power);
                 if (refreshEffects) apply(p, power);
             }
         });
@@ -135,7 +154,32 @@ public class RandomPowersMod implements ModInitializer {
         // Keep the list of "hidden armor" entities (Ghosts) up to date.
         ServerTickEvents.START_SERVER_TICK.register(this::refreshHiddenArmor);
 
+        // Fire Walker: everything you hit catches fire.
+        AttackEntityCallback.EVENT.register((player, world, hand, entity, hit) -> {
+            if (player instanceof ServerPlayer sp && powerIdOf(sp).equals("fire_walker")) {
+                entity.igniteForSeconds(5.0F);
+            }
+            return InteractionResult.PASS;
+        });
+
+        // Wolverine heals on kills, Berserker gets pumped up on kills.
+        ServerLivingEntityEvents.AFTER_DEATH.register((entity, source) -> {
+            if (!(source.getEntity() instanceof ServerPlayer killer) || killer == entity) return;
+            String id = powerIdOf(killer);
+            if (id.equals("wolverine")) {
+                killer.heal(6.0F);
+            } else if (id.equals("berserker")) {
+                fx(killer, MobEffects.STRENGTH, 10, 2);
+                fx(killer, MobEffects.SPEED, 10, 1);
+            }
+        });
+
         registerCommands();
+    }
+
+    private String powerIdOf(ServerPlayer player) {
+        State state = states.get(player.getUUID());
+        return state == null ? "" : state.powerId;
     }
 
     // --------------------------------------------------------------- commands
@@ -145,10 +189,14 @@ public class RandomPowersMod implements ModInitializer {
     }
 
     private void registerCommands() {
-        CommandRegistrationCallback.EVENT.register((dispatcher, registryAccess, environment) ->
-                dispatcher.register(Commands.literal("power")
+        CommandRegistrationCallback.EVENT.register((dispatcher, registryAccess, environment) -> {
+            // /ability  (anyone): use your power's active ability
+            dispatcher.register(Commands.literal("ability").executes(ctx -> useAbility(ctx)));
+            dispatcher.register(Commands.literal("power")
                         // /power  (anyone)
                         .executes(ctx -> showOwn(ctx))
+                        // /power ability  (anyone)
+                        .then(Commands.literal("ability").executes(ctx -> useAbility(ctx)))
                         // /power list  (anyone)
                         .then(Commands.literal("list").executes(ctx -> listPowers(ctx)))
                         // /power reroll [player]  (operators)
@@ -165,7 +213,8 @@ public class RandomPowersMod implements ModInitializer {
                                                 .suggests((ctx, builder) -> SharedSuggestionProvider.suggest(powers.keySet(), builder))
                                                 .executes(ctx -> setPower(ctx,
                                                         EntityArgument.getPlayer(ctx, "player"),
-                                                        StringArgumentType.getString(ctx, "power"))))))));
+                                                        StringArgumentType.getString(ctx, "power")))))));
+        });
     }
 
     private int showOwn(CommandContext<CommandSourceStack> ctx) throws CommandSyntaxException {
@@ -177,6 +226,26 @@ public class RandomPowersMod implements ModInitializer {
             return 0;
         }
         announce(p, power, true);
+        return 1;
+    }
+
+    private int useAbility(CommandContext<CommandSourceStack> ctx) throws CommandSyntaxException {
+        ServerPlayer p = ctx.getSource().getPlayerOrException();
+        Power power = powers.get(powerIdOf(p));
+        Ability ability = power == null ? null : abilities.get(power.id());
+        if (ability == null) {
+            ctx.getSource().sendFailure(Component.literal("Your power has no active ability."));
+            return 0;
+        }
+        long now = System.currentTimeMillis();
+        long ready = nextUse.getOrDefault(p.getUUID(), 0L);
+        if (now < ready) {
+            long left = (ready - now + 999) / 1000;
+            ctx.getSource().sendFailure(Component.literal("Ability ready in " + left + " seconds."));
+            return 0;
+        }
+        nextUse.put(p.getUUID(), now + ability.cooldownSeconds() * 1000L);
+        ability.action().run(p, ctx.getSource().getServer());
         return 1;
     }
 
@@ -195,6 +264,7 @@ public class RandomPowersMod implements ModInitializer {
     private int reroll(CommandContext<CommandSourceStack> ctx, ServerPlayer target) {
         State state = states.computeIfAbsent(target.getUUID(), k -> new State());
         clearEffects(target, state);
+        nextUse.remove(target.getUUID());
         state.powerId = randomPower(state.powerId).id();
         save();
         Power power = powers.get(state.powerId);
@@ -202,6 +272,7 @@ public class RandomPowersMod implements ModInitializer {
         resyncArmor(ctx.getSource().getServer(), target);
         apply(target, power);
         applyBody(target, power);
+        passiveTick(target, power);
         announce(target, power, false);
         ctx.getSource().sendSuccess(() -> Component.literal(
                 "Rerolled " + target.getName().getString() + " into " + power.name()), true);
@@ -216,12 +287,14 @@ public class RandomPowersMod implements ModInitializer {
         }
         State state = states.computeIfAbsent(target.getUUID(), k -> new State());
         clearEffects(target, state);
+        nextUse.remove(target.getUUID());
         state.powerId = power.id();
         save();
         refreshHiddenArmor(ctx.getSource().getServer());
         resyncArmor(ctx.getSource().getServer(), target);
         apply(target, power);
         applyBody(target, power);
+        passiveTick(target, power);
         announce(target, power, false);
         ctx.getSource().sendSuccess(() -> Component.literal(
                 "Set " + target.getName().getString() + " to " + power.name()), true);
@@ -279,6 +352,11 @@ public class RandomPowersMod implements ModInitializer {
         if (body != null) {
             player.sendSystemMessage(Component.literal("\u00a7b~ Body: " + body.text()));
         }
+        Ability ability = abilities.get(power.id());
+        if (ability != null) {
+            player.sendSystemMessage(Component.literal("\u00a7e! /ability (" + ability.cooldownSeconds()
+                    + "s cooldown): " + ability.text()));
+        }
     }
 
     private static void apply(ServerPlayer player, Power power) {
@@ -294,6 +372,7 @@ public class RandomPowersMod implements ModInitializer {
     private void clearEffects(ServerPlayer player, State state) {
         Power old = powers.get(state.powerId);
         if (old == null) return;
+        if (old.id().equals("ghost")) revokeFlight(player);
         for (Holder<MobEffect> effect : old.buffs()) player.removeEffect(effect);
         for (Holder<MobEffect> effect : old.debuffs()) player.removeEffect(effect);
         Body body = bodies.get(old.id());
@@ -351,6 +430,176 @@ public class RandomPowersMod implements ModInitializer {
         }
     }
 
+    // -------------------------------------------------------------- passives
+
+    private void passiveTick(ServerPlayer player, Power power) {
+        switch (power.id()) {
+            case "ghost" -> grantFlight(player);
+            case "aquaman" -> {
+                if (player.isInWater()) {
+                    fx(player, MobEffects.STRENGTH, 4, 1);
+                    fx(player, MobEffects.REGENERATION, 4, 1);
+                }
+            }
+            default -> { }
+        }
+    }
+
+    private static void grantFlight(ServerPlayer player) {
+        if (player.isCreative() || player.isSpectator()) return;
+        if (!player.getAbilities().mayfly) {
+            player.getAbilities().mayfly = true;
+            player.onUpdateAbilities();
+        }
+    }
+
+    private static void revokeFlight(ServerPlayer player) {
+        if (player.isCreative() || player.isSpectator()) return;
+        player.getAbilities().mayfly = false;
+        player.getAbilities().flying = false;
+        player.onUpdateAbilities();
+    }
+
+    // -------------------------------------------------------------- abilities
+
+    private static void fx(LivingEntity entity, Holder<MobEffect> effect, int seconds, int amplifier) {
+        entity.addEffect(new MobEffectInstance(effect, seconds * 20, amplifier));
+    }
+
+    private static List<LivingEntity> nearby(ServerPlayer player, double radius) {
+        List<LivingEntity> result = new ArrayList<>();
+        for (LivingEntity e : player.level().getEntitiesOfClass(LivingEntity.class, player.getBoundingBox().inflate(radius))) {
+            if (e != player) result.add(e);
+        }
+        return result;
+    }
+
+    private static void giveItem(ServerPlayer player, ItemStack stack) {
+        if (!player.getInventory().add(stack)) {
+            player.sendSystemMessage(Component.literal("\u00a77Your inventory is full, the item was lost."));
+        }
+    }
+
+    private void ability(String powerId, String text, int cooldownSeconds, Action action) {
+        abilities.put(powerId, new Ability(text, cooldownSeconds, action));
+    }
+
+    private void registerAbilities() {
+        ability("speedster", "Overdrive: Speed V and Haste III for 10 seconds.", 30, (p, server) -> {
+            fx(p, MobEffects.SPEED, 10, 4);
+            fx(p, MobEffects.HASTE, 10, 2);
+        });
+
+        ability("kangaroo", "Mega Jump: giant jumps for 6 seconds, then you float down softly.", 30, (p, server) -> {
+            fx(p, MobEffects.JUMP_BOOST, 6, 7);
+            fx(p, MobEffects.SLOW_FALLING, 12, 0);
+        });
+
+        ability("tank", "Brace: huge absorption and damage resistance for 8 seconds.", 30, (p, server) -> {
+            fx(p, MobEffects.ABSORPTION, 8, 4);
+            fx(p, MobEffects.RESISTANCE, 8, 2);
+        });
+
+        ability("cat_eyes", "Prowl: Speed III, Jump Boost III and Strength II for 6 seconds.", 30, (p, server) -> {
+            fx(p, MobEffects.SPEED, 6, 2);
+            fx(p, MobEffects.JUMP_BOOST, 6, 2);
+            fx(p, MobEffects.STRENGTH, 6, 1);
+        });
+
+        ability("aquaman", "Tidal Surge: Dolphin's Grace, Conduit Power and Regeneration for 15 seconds.", 30, (p, server) -> {
+            fx(p, MobEffects.DOLPHINS_GRACE, 15, 2);
+            fx(p, MobEffects.CONDUIT_POWER, 15, 0);
+            fx(p, MobEffects.REGENERATION, 15, 1);
+        });
+
+        ability("fire_walker", "Flame Burst: sets everything within 6 blocks on fire.", 30, (p, server) -> {
+            for (LivingEntity e : nearby(p, 6.0)) e.igniteForSeconds(6.0F);
+        });
+
+        ability("hulk", "Hulk Out: Strength III, Resistance II and Jump Boost III for 10 seconds.", 30, (p, server) -> {
+            fx(p, MobEffects.STRENGTH, 10, 2);
+            fx(p, MobEffects.RESISTANCE, 10, 1);
+            fx(p, MobEffects.JUMP_BOOST, 10, 2);
+        });
+
+        ability("wolverine", "Healing Factor: Regeneration V and Resistance for 8 seconds.", 30, (p, server) -> {
+            fx(p, MobEffects.REGENERATION, 8, 4);
+            fx(p, MobEffects.RESISTANCE, 8, 0);
+        });
+
+        ability("ghost", "Spook: everything within 8 blocks gets Blindness and Slowness for 4 seconds.", 30, (p, server) -> {
+            for (LivingEntity e : nearby(p, 8.0)) {
+                fx(e, MobEffects.BLINDNESS, 4, 0);
+                fx(e, MobEffects.SLOWNESS, 4, 1);
+            }
+        });
+
+        ability("lucky_charm", "Jackpot: get a random loot item.", 60, (p, server) -> {
+            ItemStack[] loot = {
+                    new ItemStack(Items.DIAMOND, 1), new ItemStack(Items.EMERALD, 3),
+                    new ItemStack(Items.GOLDEN_APPLE, 1), new ItemStack(Items.GOLD_INGOT, 4),
+                    new ItemStack(Items.IRON_INGOT, 6), new ItemStack(Items.COOKED_BEEF, 8),
+                    new ItemStack(Items.EXPERIENCE_BOTTLE, 5) };
+            giveItem(p, loot[random.nextInt(loot.length)]);
+        });
+
+        ability("cheetah", "Burst: Speed VI for 5 seconds.", 30, (p, server) ->
+                fx(p, MobEffects.SPEED, 5, 5));
+
+        ability("rabbit", "Hop Hop: Jump Boost V, Speed II and Slow Falling for 10 seconds.", 30, (p, server) -> {
+            fx(p, MobEffects.JUMP_BOOST, 10, 4);
+            fx(p, MobEffects.SPEED, 10, 1);
+            fx(p, MobEffects.SLOW_FALLING, 10, 0);
+        });
+
+        ability("miner", "Dig Frenzy: Haste V and Night Vision for 15 seconds.", 30, (p, server) -> {
+            fx(p, MobEffects.HASTE, 15, 4);
+            fx(p, MobEffects.NIGHT_VISION, 15, 0);
+        });
+
+        ability("berserker", "Rage: Strength IV and Speed II for 8 seconds.", 30, (p, server) -> {
+            fx(p, MobEffects.STRENGTH, 8, 3);
+            fx(p, MobEffects.SPEED, 8, 1);
+        });
+
+        ability("turtle", "Shell: Resistance IV and Slowness V for 8 seconds.", 30, (p, server) -> {
+            fx(p, MobEffects.RESISTANCE, 8, 3);
+            fx(p, MobEffects.SLOWNESS, 8, 4);
+        });
+
+        ability("plant", "Bloom: Regeneration IV and Saturation for 10 seconds.", 30, (p, server) -> {
+            fx(p, MobEffects.REGENERATION, 10, 3);
+            fx(p, MobEffects.SATURATION, 10, 0);
+        });
+
+        ability("phoenix", "Rebirth: heals you and every player within 12 blocks by 6 hearts.", 30, (p, server) -> {
+            for (ServerPlayer other : server.getPlayerList().getPlayers()) {
+                if (other.level() != p.level() || other.distanceToSqr(p) > 12.0 * 12.0) continue;
+                other.heal(12.0F);
+                if (other != p) {
+                    other.sendSystemMessage(Component.literal(
+                            "\u00a76" + p.getName().getString() + " \u00a7ehealed you with Rebirth!"));
+                }
+            }
+            p.sendSystemMessage(Component.literal("\u00a76Rebirth! \u00a7eEveryone nearby was healed."));
+        });
+
+        ability("merchant", "Pay Day: get 1 to 3 emeralds.", 90, (p, server) ->
+                giveItem(p, new ItemStack(Items.EMERALD, 1 + random.nextInt(3))));
+
+        ability("monk", "Inner Peace: heals you by 4 hearts and gives Regeneration II for 10 seconds.", 30, (p, server) -> {
+            p.heal(8.0F);
+            fx(p, MobEffects.REGENERATION, 10, 1);
+        });
+
+        ability("sea_lord", "Deep Dive: Conduit Power, Dolphin's Grace, Water Breathing and Night Vision for 20 seconds.", 30, (p, server) -> {
+            fx(p, MobEffects.CONDUIT_POWER, 20, 0);
+            fx(p, MobEffects.DOLPHINS_GRACE, 20, 1);
+            fx(p, MobEffects.WATER_BREATHING, 20, 0);
+            fx(p, MobEffects.NIGHT_VISION, 20, 0);
+        });
+    }
+
     // ---------------------------------------------------------------- bodies
 
     private static Mod mod(String key, Holder<Attribute> attribute, AttributeModifier.Operation op, double amount) {
@@ -369,9 +618,9 @@ public class RandomPowersMod implements ModInitializer {
         body("tank", "Huge, heavy and hard to push around.",
                 mod("scale", Attributes.SCALE, MULT, 0.3), mod("health", Attributes.MAX_HEALTH, ADD, 10),
                 mod("armor", Attributes.ARMOR, ADD, 4), mod("kb", Attributes.KNOCKBACK_RESISTANCE, ADD, 0.5));
-        body("cat_eyes", "Small and quick like a cat.",
+        body("cat_eyes", "Small and quick like a cat, and you always land on your feet.",
                 mod("scale", Attributes.SCALE, MULT, -0.25), mod("speed", Attributes.MOVEMENT_SPEED, MULT, 0.1),
-                mod("step", Attributes.STEP_HEIGHT, ADD, 0.4));
+                mod("step", Attributes.STEP_HEIGHT, ADD, 0.4), mod("fall", Attributes.SAFE_FALL_DISTANCE, ADD, 20));
         body("aquaman", "Built for the water.",
                 mod("water", Attributes.WATER_MOVEMENT_EFFICIENCY, ADD, 0.6), mod("oxygen", Attributes.OXYGEN_BONUS, ADD, 5));
         body("fire_walker", "Burning hot fists.",
@@ -382,8 +631,7 @@ public class RandomPowersMod implements ModInitializer {
                 mod("reach", Attributes.ENTITY_INTERACTION_RANGE, ADD, 1));
         body("wolverine", "Claws: you hit faster and harder.",
                 mod("attack", Attributes.ATTACK_DAMAGE, ADD, 2), mod("attack_speed", Attributes.ATTACK_SPEED, ADD, 1.5));
-        body("ghost", "Light as air: floaty falls and a bit quicker.",
-                mod("gravity", Attributes.GRAVITY, MULT, -0.4), mod("fall", Attributes.SAFE_FALL_DISTANCE, ADD, 3),
+        body("ghost", "Light as air and a bit quicker.",
                 mod("speed", Attributes.MOVEMENT_SPEED, MULT, 0.15));
         body("lucky_charm", "Pure luck.",
                 mod("luck", Attributes.LUCK, ADD, 3));
@@ -436,19 +684,19 @@ public class RandomPowersMod implements ModInitializer {
         add("Cat Eyes", "You see perfectly in the dark.", List.of(MobEffects.NIGHT_VISION), 0,
                 "Paws can't hold a pickaxe well.", List.of(MobEffects.MINING_FATIGUE), 0);
 
-        add("Aquaman", "Breathe underwater and swim like a dolphin.", List.of(MobEffects.WATER_BREATHING, MobEffects.DOLPHINS_GRACE), 0,
+        add("Aquaman", "Breathe underwater and swim like a dolphin. In water you get stronger and heal.", List.of(MobEffects.WATER_BREATHING, MobEffects.DOLPHINS_GRACE), 0,
                 "Dry land makes you weak.", List.of(MobEffects.WEAKNESS), 1);
 
-        add("Fire Walker", "Fire and lava can't hurt you.", List.of(MobEffects.FIRE_RESISTANCE), 0,
+        add("Fire Walker", "Fire and lava can't hurt you, and everything you hit catches fire.", List.of(MobEffects.FIRE_RESISTANCE), 0,
                 "Being this hot burns calories.", List.of(MobEffects.HUNGER), 0);
 
         add("Hulk", "Hit hard and mine fast.", List.of(MobEffects.STRENGTH, MobEffects.HASTE), 1,
                 "HULK HUNGRY. HULK ALWAYS HUNGRY.", List.of(MobEffects.HUNGER), 2);
 
-        add("Wolverine", "You heal constantly.", List.of(MobEffects.REGENERATION), 1,
+        add("Wolverine", "You heal constantly, and every kill heals you more.", List.of(MobEffects.REGENERATION), 1,
                 "Healing takes all your strength.", List.of(MobEffects.WEAKNESS), 1);
 
-        add("Ghost", "Nobody can see you, and nobody can see your armor either.", List.of(MobEffects.INVISIBILITY), 0,
+        add("Ghost", "Nobody can see you or your armor, and you can FLY (only Ghost can).", List.of(MobEffects.INVISIBILITY), 0,
                 "You're haunted by gloom. Your vision keeps fading to dark.", List.of(MobEffects.DARKNESS), 0);
 
         add("Lucky Charm", "Better loot luck.", List.of(MobEffects.LUCK), 2,
@@ -464,7 +712,7 @@ public class RandomPowersMod implements ModInitializer {
         add("Miner", "Dig like crazy and see in the dark.", List.of(MobEffects.HASTE, MobEffects.NIGHT_VISION), 2,
                 "Short legs from all those caves.", List.of(MobEffects.SLOWNESS), 0);
 
-        add("Berserker", "Hit like a truck.", List.of(MobEffects.STRENGTH), 2,
+        add("Berserker", "Hit like a truck, and every kill pumps you up with Strength and Speed.", List.of(MobEffects.STRENGTH), 2,
                 "Rage blurs your vision.", List.of(MobEffects.NAUSEA), 0);
 
         add("Turtle", "Very tough and you can breathe underwater.", List.of(MobEffects.RESISTANCE, MobEffects.WATER_BREATHING), 2,
