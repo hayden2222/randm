@@ -6,6 +6,7 @@ import java.io.Writer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -32,10 +33,12 @@ import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
 import net.minecraft.commands.SharedSuggestionProvider;
 import net.minecraft.commands.arguments.EntityArgument;
+import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.game.ClientboundSetEquipmentPacket;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.permissions.Permissions;
@@ -51,6 +54,10 @@ import net.minecraft.world.entity.ai.attributes.AttributeModifier;
 import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.levelgen.Heightmap;
+import net.minecraft.world.phys.Vec3;
 
 /**
  * Server-side only.
@@ -97,6 +104,7 @@ public class RandomPowersMod implements ModInitializer {
     private final Map<String, Ability> abilities = new HashMap<>();
     private final Map<UUID, Long> nextUse = new HashMap<>();
     private final Map<UUID, Long> phoenixReady = new HashMap<>();
+    private final Set<UUID> pendingEnd = new HashSet<>();
     private final Map<UUID, State> states = new HashMap<>();
     private Path saveFile;
     private int tickCounter = 0;
@@ -131,6 +139,7 @@ public class RandomPowersMod implements ModInitializer {
             applyBody(player, power);
             passiveTick(player, power);
             announce(player, power, returning);
+            if (!returning) onNewPower(player, power, server);
             refreshHiddenArmor(server);
             server.getPlayerList().broadcastSystemMessage(Component.literal(
                     "\u00a7e" + player.getName().getString() + " \u00a77joined with the power of \u00a76" + power.name()), false);
@@ -144,6 +153,7 @@ public class RandomPowersMod implements ModInitializer {
             boolean refreshEffects = tickCounter >= 100;
             if (refreshEffects) tickCounter = 0;
             for (ServerPlayer p : new ArrayList<>(server.getPlayerList().getPlayers())) {
+                if (pendingEnd.remove(p.getUUID())) sendToOuterEnd(p, server);
                 State state = states.get(p.getUUID());
                 if (state == null) continue;
                 Power power = powers.get(state.powerId);
@@ -173,7 +183,7 @@ public class RandomPowersMod implements ModInitializer {
 
         // Fire Walker: everything you hit catches fire.
         AttackEntityCallback.EVENT.register((player, world, hand, entity, hit) -> {
-            if (player instanceof ServerPlayer sp && powerIdOf(sp).equals("fire_walker")) {
+            if (player instanceof ServerPlayer sp && (powerIdOf(sp).equals("fire_walker") || powerIdOf(sp).equals("dragon"))) {
                 entity.igniteForSeconds(5.0F);
             }
             return InteractionResult.PASS;
@@ -185,6 +195,8 @@ public class RandomPowersMod implements ModInitializer {
             String id = powerIdOf(killer);
             if (id.equals("wolverine")) {
                 killer.heal(6.0F);
+            } else if (id.equals("vampire")) {
+                killer.heal(8.0F);
             } else if (id.equals("berserker")) {
                 fx(killer, MobEffects.STRENGTH, 10, 2);
                 fx(killer, MobEffects.SPEED, 10, 1);
@@ -320,6 +332,7 @@ public class RandomPowersMod implements ModInitializer {
         applyBody(target, power);
         passiveTick(target, power);
         announce(target, power, false);
+        onNewPower(target, power, ctx.getSource().getServer());
         ctx.getSource().sendSuccess(() -> Component.literal(
                 "Rerolled " + target.getName().getString() + " into " + power.name()), true);
         return 1;
@@ -342,6 +355,7 @@ public class RandomPowersMod implements ModInitializer {
         applyBody(target, power);
         passiveTick(target, power);
         announce(target, power, false);
+        onNewPower(target, power, ctx.getSource().getServer());
         ctx.getSource().sendSuccess(() -> Component.literal(
                 "Set " + target.getName().getString() + " to " + power.name()), true);
         return 1;
@@ -407,7 +421,11 @@ public class RandomPowersMod implements ModInitializer {
     // ----------------------------------------------------------- power logic
 
     private Power randomPower(String exceptId) {
+        // Dragon is SPECIAL: a rare 3% roll. It is never part of the normal pool.
+        Power dragon = powers.get("dragon");
+        if (dragon != null && !"dragon".equals(exceptId) && random.nextInt(100) < 3) return dragon;
         List<Power> all = new ArrayList<>(powers.values());
+        all.removeIf(p -> p.id().equals("dragon"));
         if (exceptId != null && all.size() > 1) all.removeIf(p -> p.id().equals(exceptId));
         return all.get(random.nextInt(all.size()));
     }
@@ -511,6 +529,13 @@ public class RandomPowersMod implements ModInitializer {
                 if (player.isInWater()) {
                     fx(player, MobEffects.STRENGTH, 4, 1);
                     fx(player, MobEffects.REGENERATION, 4, 1);
+                }
+            }
+            case "dragon" -> {
+                // In the End the Dragon is unstoppable.
+                if (player.level().dimension() == Level.END) {
+                    fx(player, MobEffects.REGENERATION, 4, 1);
+                    fx(player, MobEffects.SPEED, 4, 1);
                 }
             }
             case "berserker" -> {
@@ -686,12 +711,159 @@ public class RandomPowersMod implements ModInitializer {
             fx(p, MobEffects.REGENERATION, 10, 1);
         });
 
-        ability("sea_lord", "Deep Dive: Conduit Power, Dolphin's Grace, Water Breathing and Night Vision for 20 seconds.", 30, (p, server) -> {
-            fx(p, MobEffects.CONDUIT_POWER, 20, 0);
-            fx(p, MobEffects.DOLPHINS_GRACE, 20, 1);
-            fx(p, MobEffects.WATER_BREATHING, 20, 0);
-            fx(p, MobEffects.NIGHT_VISION, 20, 0);
+        ability("vampire", "Life Drain: weakens and slows everything within 8 blocks and heals you 2 hearts for each one (up to 8).", 30, (p, server) -> {
+            int count = 0;
+            for (LivingEntity e : nearby(p, 8.0)) {
+                fx(e, MobEffects.WEAKNESS, 6, 0);
+                fx(e, MobEffects.SLOWNESS, 6, 0);
+                count++;
+            }
+            p.heal(Math.min(16.0F, 4.0F * count));
+            if (count == 0) p.sendSystemMessage(Component.literal("\u00a77Nobody close enough to drain."));
         });
+
+        ability("wizard", "Arcane Blast: everything within 8 blocks floats up and glows for a few seconds, and you get Absorption.", 30, (p, server) -> {
+            for (LivingEntity e : nearby(p, 8.0)) {
+                fx(e, MobEffects.LEVITATION, 3, 0);
+                fx(e, MobEffects.GLOWING, 8, 0);
+            }
+            fx(p, MobEffects.ABSORPTION, 8, 1);
+        });
+
+        ability("spider", "Web Trap: everything within 8 blocks is Slowed (V) and Weakened for 6 seconds.", 30, (p, server) -> {
+            for (LivingEntity e : nearby(p, 8.0)) {
+                fx(e, MobEffects.SLOWNESS, 6, 4);
+                fx(e, MobEffects.WEAKNESS, 6, 0);
+            }
+        });
+
+        ability("ninja", "Smoke Bomb: everything within 8 blocks goes Blind for 4 seconds, and you turn invisible with Speed IV for 8 seconds.", 30, (p, server) -> {
+            for (LivingEntity e : nearby(p, 8.0)) fx(e, MobEffects.BLINDNESS, 4, 0);
+            fx(p, MobEffects.INVISIBILITY, 8, 0);
+            fx(p, MobEffects.SPEED, 8, 3);
+        });
+
+        ability("angel", "Blessing: every player within 15 blocks gets Regeneration III, Absorption II and Resistance for 10 seconds.", 30, (p, server) -> {
+            for (ServerPlayer other : server.getPlayerList().getPlayers()) {
+                if (other.level() != p.level() || other.distanceToSqr(p) > 15.0 * 15.0) continue;
+                fx(other, MobEffects.REGENERATION, 10, 2);
+                fx(other, MobEffects.ABSORPTION, 10, 1);
+                fx(other, MobEffects.RESISTANCE, 10, 0);
+                if (other != p) {
+                    other.sendSystemMessage(Component.literal(
+                            "\u00a7f" + p.getName().getString() + " \u00a7eblessed you!"));
+                }
+            }
+        });
+
+        ability("enderman", "Blink: teleport up to 14 blocks in the direction you are looking.", 15, (p, server) -> blink(p));
+
+        ability("zombie", "Rotting Roar: everything within 8 blocks gets Hunger III, Weakness and Nausea, and you get Strength II.", 30, (p, server) -> {
+            for (LivingEntity e : nearby(p, 8.0)) {
+                fx(e, MobEffects.HUNGER, 8, 2);
+                fx(e, MobEffects.WEAKNESS, 8, 0);
+                fx(e, MobEffects.NAUSEA, 5, 0);
+            }
+            fx(p, MobEffects.STRENGTH, 8, 1);
+        });
+
+        ability("jester", "Wild Card: three random good effects for 20 seconds.", 30, (p, server) -> {
+            List<Holder<MobEffect>> pool = new ArrayList<>(List.of(
+                    MobEffects.SPEED, MobEffects.STRENGTH, MobEffects.JUMP_BOOST, MobEffects.RESISTANCE,
+                    MobEffects.REGENERATION, MobEffects.HASTE, MobEffects.FIRE_RESISTANCE,
+                    MobEffects.ABSORPTION, MobEffects.NIGHT_VISION));
+            Collections.shuffle(pool, random);
+            for (int i = 0; i < 3; i++) fx(p, pool.get(i), 20, 1);
+            p.sendSystemMessage(Component.literal("\u00a7dWild Card! \u00a77Three random effects!"));
+        });
+
+        ability("dragon", "Dragon's Breath: sets everything within 8 blocks on fire and Weakens and Slows them, and you get Strength IV for 8 seconds.", 40, (p, server) -> {
+            for (LivingEntity e : nearby(p, 8.0)) {
+                e.igniteForSeconds(8.0F);
+                fx(e, MobEffects.WEAKNESS, 8, 0);
+                fx(e, MobEffects.SLOWNESS, 8, 0);
+            }
+            fx(p, MobEffects.STRENGTH, 8, 3);
+        });
+    }
+
+    // ------------------------------------------------------------ special moves
+
+    /** Enderman: teleport forward until something solid is in the way (max 14 blocks). */
+    private static void blink(ServerPlayer p) {
+        ServerLevel level = (ServerLevel) p.level();
+        Vec3 start = p.position();
+        Vec3 look = p.getLookAngle();
+        double bx = start.x;
+        double by = start.y;
+        double bz = start.z;
+        for (int i = 1; i <= 14; i++) {
+            double x = start.x + look.x * i;
+            double y = start.y + look.y * i;
+            double z = start.z + look.z * i;
+            BlockPos feet = BlockPos.containing(x, y, z);
+            BlockPos head = feet.above();
+            if (!level.getBlockState(feet).getCollisionShape(level, feet).isEmpty()
+                    || !level.getBlockState(head).getCollisionShape(level, head).isEmpty()) {
+                break;
+            }
+            bx = x;
+            by = y;
+            bz = z;
+        }
+        if (bx == start.x && by == start.y && bz == start.z) {
+            p.sendSystemMessage(Component.literal("\u00a77Something is blocking your blink."));
+            return;
+        }
+        p.teleportTo(level, bx, by, bz, Set.of(), p.getYRot(), p.getXRot(), true);
+    }
+
+    /** Dragon: the player wakes up on an outer End island (or on a small platform if there is only void). */
+    private void sendToOuterEnd(ServerPlayer player, MinecraftServer server) {
+        ServerLevel end = server.getLevel(Level.END);
+        if (end == null) {
+            player.sendSystemMessage(Component.literal("\u00a75The End isn't available on this server."));
+            return;
+        }
+        BlockPos spot = findOuterIsland(end);
+        player.teleportTo(end, spot.getX() + 0.5, spot.getY(), spot.getZ() + 0.5, Set.of(),
+                player.getYRot(), player.getXRot(), true);
+        player.sendSystemMessage(Component.literal("\u00a75\u00a7lYou awaken on a far-off End island..."));
+    }
+
+    private BlockPos findOuterIsland(ServerLevel end) {
+        BlockPos last = new BlockPos(1200, 70, 0);
+        for (int attempt = 0; attempt < 8; attempt++) {
+            double angle = random.nextDouble() * Math.PI * 2;
+            int dist = 1100 + random.nextInt(900);
+            int cx = (int) (Math.cos(angle) * dist);
+            int cz = (int) (Math.sin(angle) * dist);
+            last = new BlockPos(cx, 70, cz);
+            for (int dx = -48; dx <= 48; dx += 24) {
+                for (int dz = -48; dz <= 48; dz += 24) {
+                    int px = cx + dx;
+                    int pz = cz + dz;
+                    end.getChunk(px >> 4, pz >> 4); // makes sure the chunk exists
+                    int y = end.getHeight(Heightmap.Types.MOTION_BLOCKING, px, pz);
+                    if (y > 30) return new BlockPos(px, y, pz);
+                }
+            }
+        }
+        // Only void found: build a small end stone platform.
+        for (int dx = -3; dx <= 3; dx++) {
+            for (int dz = -3; dz <= 3; dz++) {
+                end.setBlockAndUpdate(last.offset(dx, 0, dz), Blocks.END_STONE.defaultBlockState());
+            }
+        }
+        return last.above();
+    }
+
+    private void onNewPower(ServerPlayer player, Power power, MinecraftServer server) {
+        if (!power.id().equals("dragon")) return;
+        pendingEnd.add(player.getUUID());
+        server.getPlayerList().broadcastSystemMessage(Component.literal(
+                "\u00a75\u00a7lA DRAGON HAS AWOKEN! \u00a7r\u00a7d" + player.getName().getString()
+                        + " \u00a75is now the Dragon!"), false);
     }
 
     // ---------------------------------------------------------------- bodies
@@ -753,8 +925,35 @@ public class RandomPowersMod implements ModInitializer {
         body("monk", "Fit and focused.",
                 mod("speed", Attributes.MOVEMENT_SPEED, MULT, 0.1), mod("attack", Attributes.ATTACK_DAMAGE, ADD, 1),
                 mod("health", Attributes.MAX_HEALTH, ADD, 2));
-        body("sea_lord", "Lord of the deep.",
-                mod("water", Attributes.WATER_MOVEMENT_EFFICIENCY, ADD, 1.0), mod("oxygen", Attributes.OXYGEN_BONUS, ADD, 10));
+        body("vampire", "Pale, lean and sharp.",
+                mod("speed", Attributes.MOVEMENT_SPEED, MULT, 0.1), mod("attack", Attributes.ATTACK_DAMAGE, ADD, 1),
+                mod("health", Attributes.MAX_HEALTH, ADD, 4));
+        body("wizard", "Tall, frail and long-reaching with your staff.",
+                mod("scale", Attributes.SCALE, MULT, 0.1), mod("health", Attributes.MAX_HEALTH, ADD, -4),
+                mod("reach", Attributes.ENTITY_INTERACTION_RANGE, ADD, 1.5));
+        body("spider", "Tiny with strong legs.",
+                mod("scale", Attributes.SCALE, MULT, -0.3), mod("step", Attributes.STEP_HEIGHT, ADD, 1.0),
+                mod("jump", Attributes.JUMP_STRENGTH, MULT, 0.3), mod("speed", Attributes.MOVEMENT_SPEED, MULT, 0.1));
+        body("ninja", "Light, fast and you land softly.",
+                mod("scale", Attributes.SCALE, MULT, -0.1), mod("speed", Attributes.MOVEMENT_SPEED, MULT, 0.2),
+                mod("fall", Attributes.SAFE_FALL_DISTANCE, ADD, 8), mod("attack_speed", Attributes.ATTACK_SPEED, ADD, 1));
+        body("angel", "Sturdy halo and feather-light landings.",
+                mod("health", Attributes.MAX_HEALTH, ADD, 4), mod("fall", Attributes.SAFE_FALL_DISTANCE, ADD, 10),
+                mod("jump", Attributes.JUMP_STRENGTH, MULT, 0.2));
+        body("enderman", "Tall, long-armed and you land safely.",
+                mod("scale", Attributes.SCALE, MULT, 0.2), mod("reach", Attributes.ENTITY_INTERACTION_RANGE, ADD, 1),
+                mod("fall", Attributes.SAFE_FALL_DISTANCE, ADD, 15));
+        body("zombie", "Tough rotten flesh.",
+                mod("health", Attributes.MAX_HEALTH, ADD, 6), mod("kb", Attributes.KNOCKBACK_RESISTANCE, ADD, 0.3));
+        body("jester", "Small, bouncy and quick.",
+                mod("scale", Attributes.SCALE, MULT, -0.1), mod("jump", Attributes.JUMP_STRENGTH, MULT, 0.2),
+                mod("speed", Attributes.MOVEMENT_SPEED, MULT, 0.1));
+        body("dragon", "Enormous, armored and mighty.",
+                mod("scale", Attributes.SCALE, MULT, 0.6), mod("health", Attributes.MAX_HEALTH, ADD, 20),
+                mod("attack", Attributes.ATTACK_DAMAGE, ADD, 4), mod("armor", Attributes.ARMOR, ADD, 6),
+                mod("kb", Attributes.KNOCKBACK_RESISTANCE, ADD, 0.5), mod("step", Attributes.STEP_HEIGHT, ADD, 1.0),
+                mod("jump", Attributes.JUMP_STRENGTH, MULT, 0.4), mod("reach", Attributes.ENTITY_INTERACTION_RANGE, ADD, 1.5),
+                mod("fall", Attributes.SAFE_FALL_DISTANCE, ADD, 20));
     }
 
     // ---------------------------------------------------------------- powers
@@ -791,7 +990,7 @@ public class RandomPowersMod implements ModInitializer {
                 "Healing takes all your strength.", List.of(MobEffects.WEAKNESS), 1);
 
         add("Ghost", "Nobody can see you, and you can FLY (only Ghost can).", List.of(MobEffects.INVISIBILITY), 0,
-                "Your eyes are hollow: you're half blind and can't sprint. Ghosts also can't wear armor.", List.of(MobEffects.BLINDNESS), 0);
+                "Too spooky for armor: Ghosts can't wear any.", List.of(), 0);
 
         add("Lucky Charm", "Better loot luck.", List.of(MobEffects.LUCK), 2,
                 "Luck has no time for hard work.", List.of(MobEffects.MINING_FATIGUE), 0);
@@ -824,7 +1023,37 @@ public class RandomPowersMod implements ModInitializer {
         add("Monk", "Balanced: a bit stronger, faster and healthier. Sneak to meditate and heal.", List.of(MobEffects.STRENGTH, MobEffects.SPEED, MobEffects.REGENERATION), 0,
                 "Fasting makes you hungry.", List.of(MobEffects.HUNGER), 0);
 
-        add("Sea Lord", "Conduit power and dolphin speed in water.", List.of(MobEffects.CONDUIT_POWER, MobEffects.DOLPHINS_GRACE), 0,
-                "Landlubbers are weak.", List.of(MobEffects.WEAKNESS), 0);
+
+        // ---- more powers ----
+        add("Vampire", "Strong, fast and sharp-eyed, and every kill heals you.",
+                List.of(MobEffects.STRENGTH, MobEffects.NIGHT_VISION, MobEffects.SPEED), 0,
+                "You thirst for blood: you're constantly hungry.", List.of(MobEffects.HUNGER), 2);
+
+        add("Wizard", "Lucky and sharp-eyed.", List.of(MobEffects.LUCK, MobEffects.NIGHT_VISION), 1,
+                "Frail old bones.", List.of(MobEffects.WEAKNESS), 1);
+
+        add("Spider", "Quick and sneaky, and you hop up ledges.",
+                List.of(MobEffects.SPEED, MobEffects.JUMP_BOOST, MobEffects.NIGHT_VISION), 0,
+                "Brittle little legs: your punches are weak.", List.of(MobEffects.WEAKNESS), 0);
+
+        add("Ninja", "Silent and fast: great speed and jumps.", List.of(MobEffects.SPEED, MobEffects.JUMP_BOOST), 1,
+                "Always on the move: you burn food fast.", List.of(MobEffects.HUNGER), 1);
+
+        add("Angel", "Float down softly and slowly regenerate.", List.of(MobEffects.SLOW_FALLING, MobEffects.REGENERATION), 0,
+                "Too gentle to fight: weak punches.", List.of(MobEffects.WEAKNESS), 1);
+
+        add("Enderman", "Fast, tall and you can blink forward.", List.of(MobEffects.SPEED, MobEffects.JUMP_BOOST), 0,
+                "Long skinny arms: your punches are weak.", List.of(MobEffects.WEAKNESS), 0);
+
+        add("Zombie", "Rotten but tough: resistance and strength.", List.of(MobEffects.RESISTANCE, MobEffects.STRENGTH), 0,
+                "Shambling and always hungry.", List.of(MobEffects.SLOWNESS, MobEffects.HUNGER), 0);
+
+        add("Jester", "Fortune favors fools: you're very lucky.", List.of(MobEffects.LUCK), 2,
+                "Everyone can see you coming: you glow.", List.of(MobEffects.GLOWING), 0);
+
+        // ---- SPECIAL (rare 3% roll, or an operator can /power set <player> dragon) ----
+        add("Dragon", "SPECIAL: huge, fireproof and terrifyingly strong. You start on a far-off End island, your hits set things on fire, and in the End you are unstoppable.",
+                List.of(MobEffects.FIRE_RESISTANCE, MobEffects.STRENGTH, MobEffects.RESISTANCE, MobEffects.SLOW_FALLING), 1,
+                "A dragon's hunger is endless and your claws are clumsy tools.", List.of(MobEffects.HUNGER, MobEffects.MINING_FATIGUE), 1);
     }
 }
