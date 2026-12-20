@@ -5,8 +5,10 @@ import java.io.Reader;
 import java.io.Writer;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -46,6 +48,7 @@ import net.minecraft.world.InteractionResult;
 import net.minecraft.world.effect.MobEffect;
 import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.effect.MobEffects;
+import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.ai.attributes.Attribute;
@@ -93,6 +96,9 @@ public class RandomPowersMod implements ModInitializer {
 
     private record Ultimate(String text, int cooldownSeconds, Action action) {}
 
+    /** Timelord: where you were (and how healthy) at one moment in time. */
+    private record Snapshot(ServerLevel level, double x, double y, double z, float health) {}
+
     private static final AttributeModifier.Operation ADD = AttributeModifier.Operation.ADD_VALUE;
     private static final AttributeModifier.Operation MULT = AttributeModifier.Operation.ADD_MULTIPLIED_BASE;
 
@@ -112,6 +118,12 @@ public class RandomPowersMod implements ModInitializer {
             MobEffects.REGENERATION, MobEffects.HASTE, MobEffects.FIRE_RESISTANCE, MobEffects.NIGHT_VISION);
     private final Map<UUID, Long> nextUse = new HashMap<>();
     private final Map<UUID, Long> phoenixReady = new HashMap<>();
+    private final Map<UUID, Long> timelordReady = new HashMap<>();
+    private final Map<UUID, Deque<Snapshot>> history = new HashMap<>();
+    /** Gojo: players hit by Blue (uuid -> mark expires at). A death while marked means a Nether respawn. */
+    private final Map<UUID, Long> blueMarks = new HashMap<>();
+    private final Set<UUID> pendingNether = new HashSet<>();
+    private final Map<UUID, Long> redNextUse = new HashMap<>();
     private final Set<UUID> pendingEnd = new HashSet<>();
     private final Map<UUID, State> states = new HashMap<>();
     private Path saveFile;
@@ -130,6 +142,8 @@ public class RandomPowersMod implements ModInitializer {
         registerAbilities();
         registerUltimates();
         registerPassiveTexts();
+        registerNewPowers();
+        registerGojo();
 
         saveFile = FabricLoader.getInstance().getConfigDir().resolve("random_powers.properties");
         load();
@@ -164,17 +178,24 @@ public class RandomPowersMod implements ModInitializer {
             if (refreshEffects) tickCounter = 0;
             for (ServerPlayer p : new ArrayList<>(server.getPlayerList().getPlayers())) {
                 if (p.isAlive() && pendingEnd.remove(p.getUUID())) sendToOuterEnd(p, server);
+                if (p.isAlive() && pendingNether.remove(p.getUUID())) sendToNether(p, server);
                 State state = states.get(p.getUUID());
                 if (state == null) continue;
                 Power power = powers.get(state.powerId);
                 if (power == null) continue;
                 applyBody(p, power);
                 passiveTick(p, power);
+                if (power.id().equals("timelord")) recordHistory(p);
                 if (refreshEffects) apply(p, power);
                 Long ready = nextUse.get(p.getUUID());
                 if (ready != null && System.currentTimeMillis() >= ready) {
                     nextUse.remove(p.getUUID());
                     p.sendSystemMessage(Component.literal("\u00a7aYour ability is ready! \u00a77/ability"));
+                }
+                Long redReady = redNextUse.get(p.getUUID());
+                if (redReady != null && System.currentTimeMillis() >= redReady) {
+                    redNextUse.remove(p.getUUID());
+                    p.sendSystemMessage(Component.literal("\u00a7c\u00a7lRed \u00a7r\u00a7ais ready! \u00a77/ability red"));
                 }
                 Long ultReady = ultNextUse.get(p.getUUID());
                 if (ultReady != null && System.currentTimeMillis() >= ultReady) {
@@ -209,6 +230,23 @@ public class RandomPowersMod implements ModInitializer {
                     case "zombie" -> fx(target, MobEffects.HUNGER, 6, 1);
                     case "wizard" -> fx(target, MobEffects.GLOWING, 6, 0);
                     case "ninja" -> fx(sp, MobEffects.SPEED, 3, 1);
+                    case "frost" -> {
+                        fx(target, MobEffects.SLOWNESS, 3, 2);
+                        fx(target, MobEffects.MINING_FATIGUE, 3, 0);
+                    }
+                    case "necromancer" -> fx(target, MobEffects.WITHER, 3, 0);
+                    case "samurai" -> {
+                        fx(sp, MobEffects.STRENGTH, 4, 1);
+                        fx(sp, MobEffects.SPEED, 4, 1);
+                    }
+                    case "shadow" -> fx(target, MobEffects.BLINDNESS, 2, 0);
+                    case "sandman" -> fx(target, MobEffects.BLINDNESS, 2, 0);
+                    case "gravity" -> fx(target, MobEffects.LEVITATION, 1, 0);
+                    case "hunter" -> fx(sp, MobEffects.SPEED, 3, 1);
+                    case "timelord" -> {
+                        fx(target, MobEffects.SLOWNESS, 4, 1);
+                        fx(target, MobEffects.WEAKNESS, 4, 0);
+                    }
                     default -> { }
                 }
             }
@@ -218,6 +256,10 @@ public class RandomPowersMod implements ModInitializer {
         // When-hurt passives.
         ServerLivingEntityEvents.ALLOW_DAMAGE.register((entity, source, amount) -> {
             if (!(entity instanceof ServerPlayer sp)) return true;
+            if (powerIdOf(sp).equals("gojo") && source.getDirectEntity() != null) {
+                EntityType<?> type = source.getDirectEntity().getType();
+                if (type == EntityType.ARROW || type == EntityType.SPECTRAL_ARROW) return false;
+            }
             switch (powerIdOf(sp)) {
                 case "hulk" -> fx(sp, MobEffects.STRENGTH, 6, 2);
                 case "turtle" -> fx(sp, MobEffects.RESISTANCE, 3, 1);
@@ -225,6 +267,15 @@ public class RandomPowersMod implements ModInitializer {
                 case "enderman" -> {
                     if (random.nextInt(5) == 0) blink(sp);
                 }
+                case "stormcaller" -> {
+                    if (random.nextInt(4) == 0) {
+                        for (LivingEntity e : nearby(sp, 4.0)) {
+                            fx(e, MobEffects.SLOWNESS, 3, 2);
+                            fx(e, MobEffects.WEAKNESS, 3, 1);
+                        }
+                    }
+                }
+                case "timelord" -> fx(sp, MobEffects.SPEED, 3, 3);
                 default -> { }
             }
             return true;
@@ -245,6 +296,13 @@ public class RandomPowersMod implements ModInitializer {
             } else if (id.equals("berserker")) {
                 fx(killer, MobEffects.STRENGTH, 10, 2);
                 fx(killer, MobEffects.SPEED, 10, 1);
+            } else if (id.equals("necromancer")) {
+                killer.heal(4.0F);
+                fx(killer, MobEffects.ABSORPTION, 15, 1);
+            } else if (id.equals("gambler") && random.nextInt(100) < 20) {
+                giveItem(killer, randomLoot());
+            } else if (id.equals("hunter")) {
+                killer.heal(4.0F);
             }
         });
 
@@ -261,6 +319,35 @@ public class RandomPowersMod implements ModInitializer {
             for (LivingEntity e : nearby(sp, 6.0)) e.igniteForSeconds(6.0F);
             sp.sendSystemMessage(Component.literal("\u00a76\u00a7lYOU RISE FROM THE ASHES! \u00a7r\u00a77(again in 5 minutes)"));
             return false;
+        });
+
+        // Timelord: a deadly hit rewinds time 10 seconds, once every 4 minutes.
+        ServerLivingEntityEvents.ALLOW_DEATH.register((entity, source, amount) -> {
+            if (!(entity instanceof ServerPlayer sp) || !powerIdOf(sp).equals("timelord")) return true;
+            long now = System.currentTimeMillis();
+            if (now < timelordReady.getOrDefault(sp.getUUID(), 0L)) return true;
+            if (!rewind(sp, 10)) return true;
+            timelordReady.put(sp.getUUID(), now + 4 * 60 * 1000L);
+            sp.setHealth(sp.getMaxHealth());
+            fx(sp, MobEffects.RESISTANCE, 5, 3);
+            fx(sp, MobEffects.SPEED, 5, 2);
+            sp.sendSystemMessage(Component.literal(
+                    "\u00a7b\u00a7lTIME REWINDS! \u00a7r\u00a77You step back 10 seconds. (again in 4 minutes)"));
+            return false;
+        });
+
+        // A real death clears the Timelord's recorded past.
+        ServerLivingEntityEvents.AFTER_DEATH.register((entity, source) -> {
+            if (!(entity instanceof ServerPlayer dead)) return;
+            history.remove(dead.getUUID());
+            // Gojo's Blue: dying within 8 seconds of being hit by it means you respawn in the Nether.
+            Long until = blueMarks.remove(dead.getUUID());
+            if (until != null && System.currentTimeMillis() <= until) {
+                pendingNether.add(dead.getUUID());
+                ((ServerLevel) dead.level()).getServer().getPlayerList().broadcastSystemMessage(Component.literal(
+                        "\u00a79\u00a7lBLUE claimed \u00a7r\u00a7e" + dead.getName().getString()
+                                + " \u00a77will respawn in the Nether!"), false);
+            }
         });
 
         registerCommands();
@@ -280,7 +367,9 @@ public class RandomPowersMod implements ModInitializer {
     private void registerCommands() {
         CommandRegistrationCallback.EVENT.register((dispatcher, registryAccess, environment) -> {
             // /ability  (anyone): use your power's active ability
-            dispatcher.register(Commands.literal("ability").executes(ctx -> useAbility(ctx)));
+            dispatcher.register(Commands.literal("ability").executes(ctx -> useAbility(ctx))
+                    .then(Commands.literal("blue").executes(ctx -> useAbility(ctx)))
+                    .then(Commands.literal("red").executes(ctx -> useRed(ctx))));
             // /ultimate  (anyone): your power's big move, with a long cooldown
             dispatcher.register(Commands.literal("ultimate").executes(ctx -> useUltimate(ctx)));
             dispatcher.register(Commands.literal("power")
@@ -496,11 +585,14 @@ public class RandomPowersMod implements ModInitializer {
     // ----------------------------------------------------------- power logic
 
     private Power randomPower(String exceptId) {
-        // Dragon is SPECIAL: a rare 3% roll. It is never part of the normal pool.
+        // Dragon (3%) and Timelord (2%) are SPECIAL rare rolls. They are never part of the normal pool.
+        int roll = random.nextInt(100);
         Power dragon = powers.get("dragon");
-        if (dragon != null && !"dragon".equals(exceptId) && random.nextInt(100) < 3) return dragon;
+        Power timelord = powers.get("timelord");
+        if (dragon != null && !"dragon".equals(exceptId) && roll < 3) return dragon;
+        if (timelord != null && !"timelord".equals(exceptId) && roll >= 3 && roll < 5) return timelord;
         List<Power> all = new ArrayList<>(powers.values());
-        all.removeIf(p -> p.id().equals("dragon"));
+        all.removeIf(p -> p.id().equals("dragon") || p.id().equals("timelord"));
         if (exceptId != null && all.size() > 1) all.removeIf(p -> p.id().equals(exceptId));
         return all.get(random.nextInt(all.size()));
     }
@@ -544,6 +636,8 @@ public class RandomPowersMod implements ModInitializer {
         Power old = powers.get(state.powerId);
         if (old == null) return;
         if (old.id().equals("ghost")) revokeFlight(player);
+        if (old.id().equals("timelord")) history.remove(player.getUUID());
+        redNextUse.remove(player.getUUID());
         for (Holder<MobEffect> effect : old.buffs()) player.removeEffect(effect);
         for (Holder<MobEffect> effect : old.debuffs()) player.removeEffect(effect);
         Body body = bodies.get(old.id());
@@ -666,6 +760,46 @@ public class RandomPowersMod implements ModInitializer {
             }
             case "miner" -> {
                 if (player.getY() < 50.0) fx(player, MobEffects.HASTE, 4, 4);
+            }
+            case "frost" -> {
+                // Cold Aura
+                for (LivingEntity e : nearby(player, 4.0)) fx(e, MobEffects.SLOWNESS, 2, 0);
+            }
+            case "stormcaller" -> {
+                if (player.level().isRaining()) {
+                    fx(player, MobEffects.STRENGTH, 4, 1);
+                    fx(player, MobEffects.SPEED, 4, 2);
+                }
+            }
+            case "shadow" -> {
+                // Stealth: sneak to vanish.
+                if (player.isShiftKeyDown()) {
+                    fx(player, MobEffects.INVISIBILITY, 3, 0);
+                    fx(player, MobEffects.SPEED, 3, 1);
+                }
+            }
+            case "gambler" -> {
+                // High Roller: every so often fate hands you something good or bad.
+                if (random.nextInt(25) == 0) {
+                    if (random.nextBoolean()) {
+                        fx(player, goodEffects.get(random.nextInt(goodEffects.size())), 8, 1);
+                    } else {
+                        List<Holder<MobEffect>> bad = List.of(MobEffects.SLOWNESS, MobEffects.WEAKNESS,
+                                MobEffects.HUNGER, MobEffects.NAUSEA, MobEffects.MINING_FATIGUE);
+                        fx(player, bad.get(random.nextInt(bad.size())), 5, 0);
+                    }
+                }
+            }
+            case "sandman" -> {
+                // Water turns you to mud.
+                if (player.isInWater()) {
+                    fx(player, MobEffects.WEAKNESS, 3, 1);
+                    fx(player, MobEffects.SLOWNESS, 3, 1);
+                }
+            }
+            case "hunter" -> {
+                // Tracker: everything nearby glows.
+                for (LivingEntity e : nearby(player, 20.0)) fx(e, MobEffects.GLOWING, 2, 0);
             }
             default -> { }
         }
@@ -911,6 +1045,508 @@ public class RandomPowersMod implements ModInitializer {
         });
     }
 
+    // ------------------------------------------------------- new powers (v2)
+
+    /** Timelord: remembers where you were each second (last 10 seconds). */
+    private void recordHistory(ServerPlayer p) {
+        if (!p.isAlive()) return;
+        Deque<Snapshot> q = history.computeIfAbsent(p.getUUID(), k -> new ArrayDeque<>());
+        q.addLast(new Snapshot((ServerLevel) p.level(), p.getX(), p.getY(), p.getZ(), p.getHealth()));
+        while (q.size() > 10) q.removeFirst();
+    }
+
+    /** Timelord: jump back in time by roughly this many seconds. Returns false if there is no past yet. */
+    private boolean rewind(ServerPlayer p, int secondsBack) {
+        Deque<Snapshot> q = history.get(p.getUUID());
+        if (q == null || q.isEmpty()) return false;
+        List<Snapshot> list = new ArrayList<>(q);
+        Snapshot s = list.get(Math.max(0, list.size() - secondsBack));
+        p.teleportTo(s.level(), s.x(), s.y(), s.z(), Set.of(), p.getYRot(), p.getXRot(), true);
+        if (s.health() > p.getHealth()) p.setHealth(Math.min(s.health(), p.getMaxHealth()));
+        fx(p, MobEffects.SLOW_FALLING, 3, 0);
+        return true;
+    }
+
+    private void registerNewPowers() {
+        // ============================================================ FROST
+        add("Frost", "Cold and tough: you take less damage, a freezing aura slows everyone close to you, and your hits freeze targets.",
+                List.of(MobEffects.RESISTANCE), 0,
+                "Your cold blood makes you sluggish.", List.of(MobEffects.SLOWNESS), 0);
+        body("frost", "Frozen giant: extra health and armor.",
+                mod("scale", Attributes.SCALE, MULT, 0.1), mod("health", Attributes.MAX_HEALTH, ADD, 4),
+                mod("armor", Attributes.ARMOR, ADD, 2), mod("kb", Attributes.KNOCKBACK_RESISTANCE, ADD, 0.2));
+        passive("frost", "Cold Aura: everything within 4 blocks is slowed, and your hits freeze targets (Slowness III and Mining Fatigue for 3 seconds).");
+        ability("frost", "Blizzard: everything within 8 blocks gets Slowness V, Mining Fatigue III and Blindness for 5 seconds, and you get Resistance III and Speed II for 8 seconds.", 30, (p, server) -> {
+            for (LivingEntity e : nearby(p, 8.0)) {
+                fx(e, MobEffects.SLOWNESS, 5, 4);
+                fx(e, MobEffects.MINING_FATIGUE, 5, 2);
+                fx(e, MobEffects.BLINDNESS, 5, 0);
+            }
+            fx(p, MobEffects.RESISTANCE, 8, 2);
+            fx(p, MobEffects.SPEED, 8, 1);
+        });
+        ultimate("frost", "Absolute Zero: everything within 15 blocks is frozen solid (Slowness VII, Weakness II and Mining Fatigue III) for 8 seconds, and you get Resistance IV, Regeneration II and Speed III for 12 seconds.", 300, (p, server) -> {
+            for (LivingEntity e : nearby(p, 15.0)) {
+                fx(e, MobEffects.SLOWNESS, 8, 6);
+                fx(e, MobEffects.WEAKNESS, 8, 1);
+                fx(e, MobEffects.MINING_FATIGUE, 8, 2);
+            }
+            fx(p, MobEffects.RESISTANCE, 12, 3);
+            fx(p, MobEffects.REGENERATION, 12, 1);
+            fx(p, MobEffects.SPEED, 12, 2);
+        });
+
+        // ====================================================== STORMCALLER
+        add("Stormcaller", "Wind and thunder answer you: you're quick and mine fast, and rain makes you far stronger.",
+                List.of(MobEffects.SPEED, MobEffects.HASTE), 0,
+                "Static crackles through your arms: your punches are weak.", List.of(MobEffects.WEAKNESS), 0);
+        body("stormcaller", "Light as the wind: fast, springy and soft landings.",
+                mod("speed", Attributes.MOVEMENT_SPEED, MULT, 0.15), mod("jump", Attributes.JUMP_STRENGTH, MULT, 0.2),
+                mod("fall", Attributes.SAFE_FALL_DISTANCE, ADD, 10));
+        passive("stormcaller", "Static Shock: when you take damage there's a 25% chance everything within 4 blocks is Slowed and Weakened. In the rain you get Strength II and Speed III.");
+        ability("stormcaller", "Gust: everything within 10 blocks is thrown into the air (Levitation for 2 seconds) and Slowed for 5 seconds, and you get Speed III and Slow Falling for 8 seconds.", 30, (p, server) -> {
+            for (LivingEntity e : nearby(p, 10.0)) {
+                fx(e, MobEffects.LEVITATION, 2, 0);
+                fx(e, MobEffects.SLOWNESS, 5, 1);
+            }
+            fx(p, MobEffects.SPEED, 8, 2);
+            fx(p, MobEffects.SLOW_FALLING, 8, 0);
+        });
+        ultimate("stormcaller", "Tempest: everything within 15 blocks is lifted (Levitation for 3 seconds), Blinded and Weakened II for 6 seconds, and you get Speed IV, Strength III, Resistance II and Slow Falling for 15 seconds.", 300, (p, server) -> {
+            for (LivingEntity e : nearby(p, 15.0)) {
+                fx(e, MobEffects.LEVITATION, 3, 0);
+                fx(e, MobEffects.BLINDNESS, 6, 0);
+                fx(e, MobEffects.WEAKNESS, 6, 1);
+            }
+            fx(p, MobEffects.SPEED, 15, 3);
+            fx(p, MobEffects.STRENGTH, 15, 2);
+            fx(p, MobEffects.RESISTANCE, 15, 1);
+            fx(p, MobEffects.SLOW_FALLING, 15, 0);
+        });
+
+        // ====================================================== NECROMANCER
+        add("Necromancer", "The dead serve you: you see in the dark, your hits wither enemies, and kills heal you.",
+                List.of(MobEffects.NIGHT_VISION, MobEffects.RESISTANCE), 0,
+                "Death clings to you: you're frail and always hungry.", List.of(MobEffects.WEAKNESS, MobEffects.HUNGER), 0);
+        body("necromancer", "Pale and gaunt, but the dead hit hard.",
+                mod("health", Attributes.MAX_HEALTH, ADD, 2), mod("attack", Attributes.ATTACK_DAMAGE, ADD, 2));
+        passive("necromancer", "Soul Harvest: your hits Wither targets for 3 seconds, and every kill heals you 2 hearts and gives Absorption.");
+        ability("necromancer", "Soul Drain: everything within 8 blocks is Withered and Slowed for 5 seconds and you heal 1 heart for each one (up to 6 hearts).", 30, (p, server) -> {
+            int count = 0;
+            for (LivingEntity e : nearby(p, 8.0)) {
+                fx(e, MobEffects.WITHER, 5, 0);
+                fx(e, MobEffects.SLOWNESS, 5, 0);
+                count++;
+            }
+            p.heal(Math.min(12.0F, 2.0F * count));
+            if (count == 0) p.sendSystemMessage(Component.literal("\u00a77Nobody close enough to drain."));
+        });
+        ultimate("necromancer", "Army of the Dead: everything within 15 blocks gets Wither II, Weakness II, Slowness II and Blindness for 6 seconds, and you get Absorption V, Strength III, Regeneration III and Resistance II for 15 seconds.", 300, (p, server) -> {
+            for (LivingEntity e : nearby(p, 15.0)) {
+                fx(e, MobEffects.WITHER, 6, 1);
+                fx(e, MobEffects.WEAKNESS, 6, 1);
+                fx(e, MobEffects.SLOWNESS, 6, 1);
+                fx(e, MobEffects.BLINDNESS, 6, 0);
+            }
+            fx(p, MobEffects.ABSORPTION, 15, 4);
+            fx(p, MobEffects.STRENGTH, 15, 2);
+            fx(p, MobEffects.REGENERATION, 15, 2);
+            fx(p, MobEffects.RESISTANCE, 15, 1);
+        });
+
+        // ========================================================= SAMURAI
+        add("Samurai", "Disciplined warrior: strong and fast, and every hit sharpens you further.",
+                List.of(MobEffects.STRENGTH, MobEffects.SPEED), 0,
+                "Your hands know only the sword: you mine slowly.", List.of(MobEffects.MINING_FATIGUE), 0);
+        body("samurai", "Honed blade arms: faster, harder strikes and a longer sword reach.",
+                mod("attack_speed", Attributes.ATTACK_SPEED, ADD, 1.5), mod("attack", Attributes.ATTACK_DAMAGE, ADD, 2),
+                mod("reach", Attributes.ENTITY_INTERACTION_RANGE, ADD, 0.5), mod("speed", Attributes.MOVEMENT_SPEED, MULT, 0.1));
+        passive("samurai", "Focus: every hit you land gives you Strength II and Speed II for 4 seconds.");
+        ability("samurai", "Iaido Slash: dash up to 10 blocks forward, then everything within 4 blocks of you is Weakened and Slowed for 4 seconds and you get Strength III for 6 seconds.", 20, (p, server) -> {
+            blink(p, 10);
+            for (LivingEntity e : nearby(p, 4.0)) {
+                fx(e, MobEffects.WEAKNESS, 4, 0);
+                fx(e, MobEffects.SLOWNESS, 4, 1);
+            }
+            fx(p, MobEffects.STRENGTH, 6, 2);
+        });
+        ultimate("samurai", "Thousand Cuts: you get Strength IV, Speed IV, Haste IV and Resistance II for 12 seconds, and everything within 8 blocks is Slowed and Weakened for 6 seconds.", 300, (p, server) -> {
+            fx(p, MobEffects.STRENGTH, 12, 3);
+            fx(p, MobEffects.SPEED, 12, 3);
+            fx(p, MobEffects.HASTE, 12, 3);
+            fx(p, MobEffects.RESISTANCE, 12, 1);
+            for (LivingEntity e : nearby(p, 8.0)) {
+                fx(e, MobEffects.SLOWNESS, 6, 1);
+                fx(e, MobEffects.WEAKNESS, 6, 1);
+            }
+        });
+
+        // ========================================================= SHADOW
+        add("Shadow", "Stalk from the darkness: great night vision and speed, and sneaking turns you invisible.",
+                List.of(MobEffects.NIGHT_VISION, MobEffects.SPEED), 0,
+                "Daylight is not kind to you: your punches are weak.", List.of(MobEffects.WEAKNESS), 0);
+        body("shadow", "Small, silent and quick.",
+                mod("scale", Attributes.SCALE, MULT, -0.1), mod("speed", Attributes.MOVEMENT_SPEED, MULT, 0.15),
+                mod("attack", Attributes.ATTACK_DAMAGE, ADD, 1));
+        passive("shadow", "Stealth: sneaking makes you invisible with Speed II, and your hits Blind targets for 2 seconds.");
+        ability("shadow", "Shadow Step: teleport up to 12 blocks forward and turn invisible with Speed III for 6 seconds.", 20, (p, server) -> {
+            blink(p, 12);
+            fx(p, MobEffects.INVISIBILITY, 6, 0);
+            fx(p, MobEffects.SPEED, 6, 2);
+        });
+        ultimate("shadow", "Eclipse: everything within 15 blocks is plunged into Darkness, Blindness and Slowness II for 8 seconds, and you turn invisible with Speed IV, Strength II and Night Vision for 12 seconds.", 300, (p, server) -> {
+            for (LivingEntity e : nearby(p, 15.0)) {
+                fx(e, MobEffects.DARKNESS, 8, 0);
+                fx(e, MobEffects.BLINDNESS, 8, 0);
+                fx(e, MobEffects.SLOWNESS, 8, 1);
+            }
+            fx(p, MobEffects.INVISIBILITY, 12, 0);
+            fx(p, MobEffects.SPEED, 12, 3);
+            fx(p, MobEffects.STRENGTH, 12, 1);
+            fx(p, MobEffects.NIGHT_VISION, 12, 0);
+        });
+
+        // ========================================================= GAMBLER
+        add("Gambler", "Fortune's favorite: you're lucky and quick, and a fifth of your kills drop bonus loot.",
+                List.of(MobEffects.LUCK, MobEffects.SPEED), 1,
+                "Poker nights make you starving.", List.of(MobEffects.HUNGER), 1);
+        body("gambler", "Lucky and loaded.",
+                mod("luck", Attributes.LUCK, ADD, 2), mod("speed", Attributes.MOVEMENT_SPEED, MULT, 0.05));
+        passive("gambler", "High Roller: every so often a random good or bad effect hits you, and 20% of your kills give bonus loot.");
+        ability("gambler", "Coin Flip: heads gives you Strength III, Speed III and Regeneration II for 10 seconds, tails gives you Weakness, Slowness and Hunger for 6 seconds.", 30, (p, server) -> {
+            if (random.nextBoolean()) {
+                fx(p, MobEffects.STRENGTH, 10, 2);
+                fx(p, MobEffects.SPEED, 10, 2);
+                fx(p, MobEffects.REGENERATION, 10, 1);
+                p.sendSystemMessage(Component.literal("\u00a76Heads! \u00a77You win big."));
+            } else {
+                fx(p, MobEffects.WEAKNESS, 6, 0);
+                fx(p, MobEffects.SLOWNESS, 6, 0);
+                fx(p, MobEffects.HUNGER, 6, 0);
+                p.sendSystemMessage(Component.literal("\u00a7cTails! \u00a77The house wins."));
+            }
+        });
+        ultimate("gambler", "All In: roll the dice! One third JACKPOT (full heal, Strength IV, Speed IV, Resistance III and 3 loot items), one third a decent win (Strength II, Speed II and a loot item), one third a BUST (Weakness II, Slowness II and Hunger III for 10 seconds).", 300, (p, server) -> {
+            int roll = random.nextInt(3);
+            if (roll == 0) {
+                p.setHealth(p.getMaxHealth());
+                fx(p, MobEffects.STRENGTH, 20, 3);
+                fx(p, MobEffects.SPEED, 20, 3);
+                fx(p, MobEffects.RESISTANCE, 20, 2);
+                for (int i = 0; i < 3; i++) giveItem(p, randomLoot());
+                p.sendSystemMessage(Component.literal("\u00a76\u00a7lJACKPOT! \u00a7r\u00a77Full health, huge buffs and 3 loot items!"));
+            } else if (roll == 1) {
+                fx(p, MobEffects.STRENGTH, 15, 1);
+                fx(p, MobEffects.SPEED, 15, 1);
+                giveItem(p, randomLoot());
+                p.sendSystemMessage(Component.literal("\u00a7eA decent win. \u00a77Some buffs and a loot item."));
+            } else {
+                fx(p, MobEffects.WEAKNESS, 10, 1);
+                fx(p, MobEffects.SLOWNESS, 10, 1);
+                fx(p, MobEffects.HUNGER, 10, 2);
+                p.sendSystemMessage(Component.literal("\u00a7c\u00a7lBUST! \u00a7r\u00a77You lost it all."));
+            }
+        });
+
+        // ========================================================= SANDMAN
+        add("Sandman", "Master of the desert: fast, fireproof, and your hits blind enemies.",
+                List.of(MobEffects.SPEED, MobEffects.FIRE_RESISTANCE), 0,
+                "Sand slips through your fingers: you dig slowly.", List.of(MobEffects.MINING_FATIGUE), 0);
+        body("sandman", "Dusty and quick, with sure footing on dunes.",
+                mod("speed", Attributes.MOVEMENT_SPEED, MULT, 0.1), mod("step", Attributes.STEP_HEIGHT, ADD, 0.5),
+                mod("health", Attributes.MAX_HEALTH, ADD, 2));
+        passive("sandman", "Sand in the Eyes: your hits Blind targets for 2 seconds. Water turns you to mud (Weakness II and Slowness II).");
+        ability("sandman", "Sandstorm: everything within 10 blocks is Blinded and Slowed III for 5 seconds, and you get Speed IV and Resistance for 6 seconds.", 30, (p, server) -> {
+            for (LivingEntity e : nearby(p, 10.0)) {
+                fx(e, MobEffects.BLINDNESS, 5, 0);
+                fx(e, MobEffects.SLOWNESS, 5, 2);
+            }
+            fx(p, MobEffects.SPEED, 6, 3);
+            fx(p, MobEffects.RESISTANCE, 6, 0);
+        });
+        ultimate("sandman", "Desert Collapse: everything within 15 blocks is Blinded, Slowed IV, Weakened and Mining Fatigued for 8 seconds, and you get Speed III, Resistance III and Strength II for 15 seconds.", 300, (p, server) -> {
+            for (LivingEntity e : nearby(p, 15.0)) {
+                fx(e, MobEffects.BLINDNESS, 8, 0);
+                fx(e, MobEffects.SLOWNESS, 8, 3);
+                fx(e, MobEffects.WEAKNESS, 8, 0);
+                fx(e, MobEffects.MINING_FATIGUE, 8, 1);
+            }
+            fx(p, MobEffects.SPEED, 15, 2);
+            fx(p, MobEffects.RESISTANCE, 15, 2);
+            fx(p, MobEffects.STRENGTH, 15, 1);
+        });
+
+        // ========================================================= GRAVITY
+        add("Gravity", "You bend gravity: you float down softly, jump high, and your hits lift enemies off the ground.",
+                List.of(MobEffects.SLOW_FALLING, MobEffects.JUMP_BOOST), 0,
+                "Weightless hands have a weak grip: your punches are weak.", List.of(MobEffects.WEAKNESS), 0);
+        body("gravity", "Weightless: floaty jumps and soft landings.",
+                mod("gravity", Attributes.GRAVITY, MULT, -0.3), mod("jump", Attributes.JUMP_STRENGTH, MULT, 0.3),
+                mod("fall", Attributes.SAFE_FALL_DISTANCE, ADD, 10));
+        passive("gravity", "Lift: your hits make targets float for 1 second.");
+        ability("gravity", "Gravity Well: everything within 8 blocks floats up (Levitation for 3 seconds) and is Slowed for 5 seconds, and you get Jump Boost III and Slow Falling for 10 seconds.", 30, (p, server) -> {
+            for (LivingEntity e : nearby(p, 8.0)) {
+                fx(e, MobEffects.LEVITATION, 3, 0);
+                fx(e, MobEffects.SLOWNESS, 5, 1);
+            }
+            fx(p, MobEffects.JUMP_BOOST, 10, 2);
+            fx(p, MobEffects.SLOW_FALLING, 10, 0);
+        });
+        ultimate("gravity", "Singularity: everything within 15 blocks is lifted (Levitation for 3 seconds) then crushed with Slowness VI, Weakness III and Mining Fatigue III for 8 seconds, and you get Resistance IV, Strength II and Slow Falling for 12 seconds.", 300, (p, server) -> {
+            for (LivingEntity e : nearby(p, 15.0)) {
+                fx(e, MobEffects.LEVITATION, 3, 0);
+                fx(e, MobEffects.SLOWNESS, 8, 5);
+                fx(e, MobEffects.WEAKNESS, 8, 2);
+                fx(e, MobEffects.MINING_FATIGUE, 8, 2);
+            }
+            fx(p, MobEffects.RESISTANCE, 12, 3);
+            fx(p, MobEffects.STRENGTH, 12, 1);
+            fx(p, MobEffects.SLOW_FALLING, 12, 0);
+        });
+
+        // ========================================================= HUNTER
+        add("Hunter", "Nothing escapes you: you see in the dark, you're fast, and everything within 20 blocks glows so you can track it.",
+                List.of(MobEffects.NIGHT_VISION, MobEffects.SPEED), 0,
+                "Always on the hunt: you're constantly hungry.", List.of(MobEffects.HUNGER), 0);
+        body("hunter", "Lean and keen-eyed: you strike from farther away.",
+                mod("speed", Attributes.MOVEMENT_SPEED, MULT, 0.15), mod("reach", Attributes.ENTITY_INTERACTION_RANGE, ADD, 1),
+                mod("attack", Attributes.ATTACK_DAMAGE, ADD, 1));
+        passive("hunter", "Tracker: everything within 20 blocks glows, your hits give you Speed II for 3 seconds, and every kill heals you 2 hearts.");
+        ability("hunter", "Hunter's Mark: everything within 16 blocks glows and is Slowed for 8 seconds, and you get Speed III and Strength II for 8 seconds.", 30, (p, server) -> {
+            for (LivingEntity e : nearby(p, 16.0)) {
+                fx(e, MobEffects.GLOWING, 8, 0);
+                fx(e, MobEffects.SLOWNESS, 8, 0);
+            }
+            fx(p, MobEffects.SPEED, 8, 2);
+            fx(p, MobEffects.STRENGTH, 8, 1);
+        });
+        ultimate("hunter", "Apex Predator: you get Speed V, Strength IV, Resistance II, Regeneration III and Night Vision for 15 seconds, and everything within 20 blocks glows and is Weakened for 10 seconds.", 300, (p, server) -> {
+            fx(p, MobEffects.SPEED, 15, 4);
+            fx(p, MobEffects.STRENGTH, 15, 3);
+            fx(p, MobEffects.RESISTANCE, 15, 1);
+            fx(p, MobEffects.REGENERATION, 15, 2);
+            fx(p, MobEffects.NIGHT_VISION, 15, 0);
+            for (LivingEntity e : nearby(p, 20.0)) {
+                fx(e, MobEffects.GLOWING, 10, 0);
+                fx(e, MobEffects.WEAKNESS, 10, 0);
+            }
+        });
+
+        // ============================================== SPECIAL: TIMELORD
+        // Rare 2% roll, or an operator can /power set <player> timelord
+        add("Timelord", "SPECIAL: Master of time. You're fast, hasty and heal constantly. You can REWIND time, and a deadly hit rewinds you 10 seconds into the past (once every 4 minutes).",
+                List.of(MobEffects.SPEED, MobEffects.HASTE, MobEffects.REGENERATION), 1,
+                "Time takes its toll: you're weak and always a little hungry.", List.of(MobEffects.WEAKNESS, MobEffects.HUNGER), 0);
+        body("timelord", "Lanky and quick: everything you do is faster.",
+                mod("speed", Attributes.MOVEMENT_SPEED, MULT, 0.15), mod("attack_speed", Attributes.ATTACK_SPEED, ADD, 1.0),
+                mod("health", Attributes.MAX_HEALTH, ADD, 4), mod("scale", Attributes.SCALE, MULT, 0.05));
+        passive("timelord", "Temporal Shield: a deadly hit rewinds time 10 seconds, restoring your position and full health (once every 4 minutes). Taking damage gives you Speed IV for 3 seconds, and your hits slow targets' time (Slowness II and Weakness for 4 seconds).");
+        ability("timelord", "Rewind: snap back to where you were 5 seconds ago, and get your health back if it was higher then.", 30, (p, server) -> {
+            if (rewind(p, 5)) {
+                p.sendSystemMessage(Component.literal("\u00a7bRewind! \u00a77Back 5 seconds."));
+            } else {
+                p.sendSystemMessage(Component.literal("\u00a77Not enough time has passed to rewind."));
+            }
+        });
+        ultimate("timelord", "Time Lock: everything within 20 blocks is frozen in time (Slowness VII, Weakness III and Mining Fatigue III) for 8 seconds, while you get Speed V, Haste V, Strength III and Regeneration III for 10 seconds.", 600, (p, server) -> {
+            for (LivingEntity e : nearby(p, 20.0)) {
+                fx(e, MobEffects.SLOWNESS, 8, 6);
+                fx(e, MobEffects.WEAKNESS, 8, 2);
+                fx(e, MobEffects.MINING_FATIGUE, 8, 2);
+            }
+            fx(p, MobEffects.SPEED, 10, 4);
+            fx(p, MobEffects.HASTE, 10, 4);
+            fx(p, MobEffects.STRENGTH, 10, 2);
+            fx(p, MobEffects.REGENERATION, 10, 2);
+        });
+    }
+
+    // ------------------------------------------------------------------ gojo
+
+    private void registerGojo() {
+        add("Gojo", "The Strongest: Six Eyes (night vision), speed and toughness. Infinity means arrows can never touch you. You throw Blue and Red, and Hollow Purple erases everything in a line.",
+                List.of(MobEffects.NIGHT_VISION, MobEffects.SPEED, MobEffects.RESISTANCE), 0,
+                "Cursed energy burns calories: you're always starving, and you can't be bothered to mine.",
+                List.of(MobEffects.HUNGER, MobEffects.MINING_FATIGUE), 0);
+        body("gojo", "Tall and unreal: quick, long-reaching and sturdy.",
+                mod("scale", Attributes.SCALE, MULT, 0.1), mod("speed", Attributes.MOVEMENT_SPEED, MULT, 0.15),
+                mod("reach", Attributes.ENTITY_INTERACTION_RANGE, ADD, 1.5), mod("health", Attributes.MAX_HEALTH, ADD, 4));
+        passive("gojo", "Infinity: arrows (and spectral arrows) can never hit you.");
+        ability("gojo", "Blue: pulls everything within 14 blocks to you, hurts it (Instant Damage) and Slows it for 3 seconds. If it kills a player, that player respawns in the NETHER. Use /ability red for Red: blasts everything within 12 blocks 10 blocks away from you, hurts it and Weakens it for 5 seconds (Red has its own cooldown).",
+                25, (p, server) -> blueBlast(p, server));
+        ultimate("gojo", "Hollow Purple: fire a beam up to 30 blocks where you are looking. Everything in it is ERASED: Instant Damage II, Wither II for 6 seconds, Slowness V, Weakness III, Blindness and Nausea for 8 seconds and Mining Fatigue III for 10 seconds. The strain leaves you drained (Slowness II and Weakness II for 6 seconds).",
+                600, (p, server) -> hollowPurple(p));
+    }
+
+    /** Blue: pull everything in, hurt it, and mark players so a death from it sends them to the Nether. */
+    private void blueBlast(ServerPlayer p, MinecraftServer server) {
+        ServerLevel level = (ServerLevel) p.level();
+        long now = System.currentTimeMillis();
+        int count = 0;
+        for (LivingEntity e : nearby(p, 14.0)) {
+            if (e.distanceToSqr(p) > 14.0 * 14.0) continue;
+            pullToward(level, e, p);
+            e.addEffect(new MobEffectInstance(MobEffects.INSTANT_DAMAGE, 1, 0));
+            fx(e, MobEffects.SLOWNESS, 3, 3);
+            if (e instanceof ServerPlayer) blueMarks.put(e.getUUID(), now + 8000L);
+            count++;
+        }
+        if (count == 0) p.sendSystemMessage(Component.literal("\u00a77Nothing in range for Blue."));
+        else p.sendSystemMessage(Component.literal("\u00a79\u00a7lCursed Technique Lapse: Blue!"));
+    }
+
+    /** Red: blast everything away from you, hurt and weaken it. */
+    private void redBlast(ServerPlayer p) {
+        ServerLevel level = (ServerLevel) p.level();
+        int count = 0;
+        for (LivingEntity e : nearby(p, 12.0)) {
+            if (e.distanceToSqr(p) > 12.0 * 12.0) continue;
+            pushAway(level, e, p, 10.0);
+            e.addEffect(new MobEffectInstance(MobEffects.INSTANT_DAMAGE, 1, 0));
+            fx(e, MobEffects.WEAKNESS, 5, 1);
+            count++;
+        }
+        if (count == 0) p.sendSystemMessage(Component.literal("\u00a77Nothing in range for Red."));
+        else p.sendSystemMessage(Component.literal("\u00a7c\u00a7lCursed Technique Reversal: Red!"));
+    }
+
+    private int useRed(CommandContext<CommandSourceStack> ctx) throws CommandSyntaxException {
+        ServerPlayer p = ctx.getSource().getPlayerOrException();
+        if (!powerIdOf(p).equals("gojo")) {
+            ctx.getSource().sendFailure(Component.literal("Only Gojo can use Red."));
+            return 0;
+        }
+        long now = System.currentTimeMillis();
+        long ready = redNextUse.getOrDefault(p.getUUID(), 0L);
+        if (now < ready) {
+            long left = (ready - now + 999) / 1000;
+            ctx.getSource().sendFailure(Component.literal("Red ready in " + left + " seconds."));
+            return 0;
+        }
+        redNextUse.put(p.getUUID(), now + 25 * 1000L);
+        redBlast(p);
+        return 1;
+    }
+
+    /** Hollow Purple: a beam that erases everything along your line of sight. */
+    private void hollowPurple(ServerPlayer p) {
+        Vec3 origin = p.getEyePosition();
+        Vec3 look = p.getLookAngle();
+        int hit = 0;
+        for (LivingEntity e : nearby(p, 30.0)) {
+            Vec3 v = e.getEyePosition().subtract(origin);
+            double along = v.dot(look);
+            if (along < 0.0 || along > 30.0) continue;
+            double off = v.subtract(look.scale(along)).length();
+            if (off > 3.5) continue;
+            e.addEffect(new MobEffectInstance(MobEffects.INSTANT_DAMAGE, 1, 1));
+            fx(e, MobEffects.WITHER, 6, 1);
+            fx(e, MobEffects.SLOWNESS, 8, 4);
+            fx(e, MobEffects.WEAKNESS, 8, 2);
+            fx(e, MobEffects.BLINDNESS, 8, 0);
+            fx(e, MobEffects.NAUSEA, 8, 0);
+            fx(e, MobEffects.MINING_FATIGUE, 10, 2);
+            hit++;
+        }
+        fx(p, MobEffects.SLOWNESS, 6, 1);
+        fx(p, MobEffects.WEAKNESS, 6, 1);
+        p.sendSystemMessage(Component.literal(hit == 0
+                ? "\u00a75Hollow Purple hit nothing."
+                : "\u00a75\u00a7lHollow Purple erased " + hit + (hit == 1 ? " target" : " targets") + "."));
+    }
+
+    private static void pullToward(ServerLevel level, LivingEntity e, ServerPlayer p) {
+        Vec3 d = p.position().subtract(e.position());
+        double dist = d.length();
+        if (dist < 2.5) return;
+        shove(level, e, d.scale(1.0 / dist), dist - 2.0);
+    }
+
+    private static void pushAway(ServerLevel level, LivingEntity e, ServerPlayer p, double blocks) {
+        Vec3 d = e.position().subtract(p.position());
+        d = new Vec3(d.x, 0.0, d.z);
+        double dist = d.length();
+        Vec3 dir;
+        if (dist < 0.01) {
+            Vec3 look = p.getLookAngle();
+            dir = new Vec3(look.x, 0.0, look.z);
+            double len = dir.length();
+            dir = len < 0.01 ? new Vec3(1.0, 0.0, 0.0) : dir.scale(1.0 / len);
+        } else {
+            dir = d.scale(1.0 / dist);
+        }
+        shove(level, e, dir, blocks);
+    }
+
+    /** Moves an entity along a direction until something solid is in the way. */
+    private static void shove(ServerLevel level, LivingEntity e, Vec3 dir, double blocks) {
+        Vec3 start = e.position();
+        double bx = start.x;
+        double by = start.y;
+        double bz = start.z;
+        for (int i = 1; i <= (int) blocks; i++) {
+            double x = start.x + dir.x * i;
+            double y = start.y + dir.y * i;
+            double z = start.z + dir.z * i;
+            BlockPos feet = BlockPos.containing(x, y, z);
+            BlockPos head = feet.above();
+            if (!level.getBlockState(feet).getCollisionShape(level, feet).isEmpty()
+                    || !level.getBlockState(head).getCollisionShape(level, head).isEmpty()) {
+                break;
+            }
+            bx = x;
+            by = y;
+            bz = z;
+        }
+        if (bx == start.x && by == start.y && bz == start.z) return;
+        e.teleportTo(level, bx, by, bz, Set.of(), e.getYRot(), e.getXRot(), true);
+    }
+
+    /** Someone killed by Blue wakes up in the Nether. */
+    private void sendToNether(ServerPlayer player, MinecraftServer server) {
+        ServerLevel nether = server.getLevel(Level.NETHER);
+        if (nether == null) {
+            player.sendSystemMessage(Component.literal("\u00a7cThe Nether isn't available on this server."));
+            return;
+        }
+        BlockPos spot = findNetherSpot(nether, (int) (player.getX() / 8.0), (int) (player.getZ() / 8.0));
+        player.teleportTo(nether, spot.getX() + 0.5, spot.getY(), spot.getZ() + 0.5, Set.of(),
+                player.getYRot(), player.getXRot(), true);
+        fx(player, MobEffects.FIRE_RESISTANCE, 10, 0);
+        player.sendSystemMessage(Component.literal("\u00a79\u00a7lBlue dragged you into the Nether..."));
+    }
+
+    private BlockPos findNetherSpot(ServerLevel nether, int cx, int cz) {
+        for (int attempt = 0; attempt < 12; attempt++) {
+            int px = cx + (attempt == 0 ? 0 : random.nextInt(161) - 80);
+            int pz = cz + (attempt == 0 ? 0 : random.nextInt(161) - 80);
+            nether.getChunk(px >> 4, pz >> 4); // makes sure the chunk exists
+            for (int y = 110; y >= 33; y--) {
+                BlockPos floor = new BlockPos(px, y, pz);
+                BlockPos feet = floor.above();
+                BlockPos head = feet.above();
+                if (nether.getBlockState(floor).getCollisionShape(nether, floor).isEmpty()) continue;
+                if (!nether.getBlockState(floor).getFluidState().isEmpty()) continue;
+                if (!nether.getBlockState(feet).getCollisionShape(nether, feet).isEmpty()) continue;
+                if (!nether.getBlockState(head).getCollisionShape(nether, head).isEmpty()) continue;
+                if (!nether.getBlockState(feet).getFluidState().isEmpty()) continue;
+                if (!nether.getBlockState(head).getFluidState().isEmpty()) continue;
+                return feet;
+            }
+        }
+        // Nothing safe found: build a small netherrack platform.
+        BlockPos base = new BlockPos(cx, 80, cz);
+        for (int dx = -3; dx <= 3; dx++) {
+            for (int dz = -3; dz <= 3; dz++) {
+                nether.setBlockAndUpdate(base.offset(dx, 0, dz), Blocks.NETHERRACK.defaultBlockState());
+                for (int dy = 1; dy <= 3; dy++) {
+                    nether.setBlockAndUpdate(base.offset(dx, dy, dz), Blocks.AIR.defaultBlockState());
+                }
+            }
+        }
+        return base.above();
+    }
+
     // ------------------------------------------------------------ special moves
 
     /** Enderman: teleport forward until something solid is in the way (max 14 blocks). */
@@ -987,6 +1623,13 @@ public class RandomPowersMod implements ModInitializer {
     }
 
     private void onNewPower(ServerPlayer player, Power power, MinecraftServer server) {
+        if (power.id().equals("timelord")) {
+            history.remove(player.getUUID());
+            server.getPlayerList().broadcastSystemMessage(Component.literal(
+                    "\u00a7b\u00a7lTIME ITSELF BENDS! \u00a7r\u00a73" + player.getName().getString()
+                            + " \u00a7bis now a Timelord!"), false);
+            return;
+        }
         if (!power.id().equals("dragon")) return;
         pendingEnd.add(player.getUUID());
         server.getPlayerList().broadcastSystemMessage(Component.literal(
@@ -1466,6 +2109,6 @@ public class RandomPowersMod implements ModInitializer {
         // ---- SPECIAL (rare 3% roll, or an operator can /power set <player> dragon) ----
         add("Dragon", "SPECIAL: huge, fireproof and terrifyingly strong. You start on a far-off End island, your hits set things on fire, and in the End you are unstoppable.",
                 List.of(MobEffects.FIRE_RESISTANCE, MobEffects.STRENGTH, MobEffects.RESISTANCE, MobEffects.SLOW_FALLING), 1,
-                "A dragon's hunger is endless and your claws are clumsy tools.", List.of(MobEffects.HUNGER, MobEffects.MINING_FATIGUE), 1);
+                "A dragon's hunger is endless and your claws are clumsy tools.", List.of(MobEffects.HUNGER, MobEffects.MINING_FATIGUE), 0);
     }
 }
