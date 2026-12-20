@@ -7,14 +7,17 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Random;
+import java.util.Set;
 import java.util.UUID;
 
 import com.mojang.brigadier.arguments.StringArgumentType;
+import com.mojang.datafixers.util.Pair;
 import com.mojang.brigadier.context.CommandContext;
 import com.mojang.brigadier.exceptions.CommandSyntaxException;
 
@@ -29,24 +32,29 @@ import net.minecraft.commands.SharedSuggestionProvider;
 import net.minecraft.commands.arguments.EntityArgument;
 import net.minecraft.core.Holder;
 import net.minecraft.network.chat.Component;
+import net.minecraft.network.protocol.game.ClientboundSetEquipmentPacket;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.resources.Identifier;
 import net.minecraft.server.permissions.Permissions;
 import net.minecraft.world.effect.MobEffect;
 import net.minecraft.world.effect.MobEffectInstance;
 import net.minecraft.world.effect.MobEffects;
 import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.ai.attributes.Attribute;
+import net.minecraft.world.entity.ai.attributes.AttributeInstance;
 import net.minecraft.world.entity.ai.attributes.AttributeModifier;
 import net.minecraft.world.entity.ai.attributes.Attributes;
-import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.item.ItemStack;
 
 /**
  * Server-side only.
  *  - Everyone gets a random power + matching drawback the first time they join.
  *  - Powers are SAVED, so you keep the same power when you rejoin.
+ *  - Powers also change your BODY (size, health, jump, reach...) through attributes.
  *  - Operators can /power reroll and /power set.
- *  - Ghosts are fully invisible: armor slips off them so it can't give them away.
+ *  - Ghosts are fully invisible: they can wear armor, but other players never see it
+ *    (see mixin/ClientboundSetEquipmentPacketMixin).
  */
 public class RandomPowersMod implements ModInitializer {
 
@@ -58,22 +66,32 @@ public class RandomPowersMod implements ModInitializer {
             String downside,
             List<Holder<MobEffect>> debuffs, int debuffAmp) {}
 
+    private record Mod(Identifier id, Holder<Attribute> attribute, double amount, AttributeModifier.Operation op) {}
+
+    private record Body(String text, List<Mod> mods) {}
+
+    private static final AttributeModifier.Operation ADD = AttributeModifier.Operation.ADD_VALUE;
+    private static final AttributeModifier.Operation MULT = AttributeModifier.Operation.ADD_MULTIPLIED_BASE;
+
     private static final class State {
         String powerId;
     }
 
     private final Random random = new Random();
     private final Map<String, Power> powers = new LinkedHashMap<>();
+    private final Map<String, Body> bodies = new HashMap<>();
     private final Map<UUID, State> states = new HashMap<>();
     private Path saveFile;
     private int tickCounter = 0;
-    private int ghostCounter = 0;
+    /** Entity ids of players whose armor must be hidden from everyone else. */
+    private static volatile Set<Integer> hiddenArmorIds = Set.of();
 
     // ------------------------------------------------------------------ setup
 
     @Override
     public void onInitialize() {
         registerPowers();
+        registerBodies();
 
         saveFile = FabricLoader.getInstance().getConfigDir().resolve("random_powers.properties");
         load();
@@ -90,32 +108,32 @@ public class RandomPowersMod implements ModInitializer {
             }
             Power power = powers.get(state.powerId);
             apply(player, power);
+            applyBody(player, power);
             announce(player, power, returning);
+            refreshHiddenArmor(server);
             server.getPlayerList().broadcastSystemMessage(Component.literal(
                     "\u00a7e" + player.getName().getString() + " \u00a77joined with the power of \u00a76" + power.name()), false);
         });
 
-        // Re-apply every 5 seconds so powers come back after death or milk.
+        // Every second make sure body changes are on; every 5 seconds refresh potion effects
+        // (so powers come back after death or milk).
         ServerTickEvents.END_SERVER_TICK.register(server -> {
-            if (++tickCounter < 100) return;
-            tickCounter = 0;
+            tickCounter++;
+            if (tickCounter % 20 != 0) return;
+            boolean refreshEffects = tickCounter >= 100;
+            if (refreshEffects) tickCounter = 0;
             for (ServerPlayer p : new ArrayList<>(server.getPlayerList().getPlayers())) {
                 State state = states.get(p.getUUID());
                 if (state == null) continue;
                 Power power = powers.get(state.powerId);
-                if (power != null) apply(p, power);
+                if (power == null) continue;
+                applyBody(p, power);
+                if (refreshEffects) apply(p, power);
             }
         });
 
-        // Ghosts: armor can't stay on, otherwise it floats around visibly.
-        ServerTickEvents.END_SERVER_TICK.register(server -> {
-            if (++ghostCounter < 10) return;
-            ghostCounter = 0;
-            for (ServerPlayer p : new ArrayList<>(server.getPlayerList().getPlayers())) {
-                State state = states.get(p.getUUID());
-                if (state != null && state.powerId.equals("ghost")) stripArmor(p);
-            }
-        });
+        // Keep the list of "hidden armor" entities (Ghosts) up to date.
+        ServerTickEvents.START_SERVER_TICK.register(this::refreshHiddenArmor);
 
         registerCommands();
     }
@@ -180,7 +198,10 @@ public class RandomPowersMod implements ModInitializer {
         state.powerId = randomPower(state.powerId).id();
         save();
         Power power = powers.get(state.powerId);
+        refreshHiddenArmor(ctx.getSource().getServer());
+        resyncArmor(ctx.getSource().getServer(), target);
         apply(target, power);
+        applyBody(target, power);
         announce(target, power, false);
         ctx.getSource().sendSuccess(() -> Component.literal(
                 "Rerolled " + target.getName().getString() + " into " + power.name()), true);
@@ -197,7 +218,10 @@ public class RandomPowersMod implements ModInitializer {
         clearEffects(target, state);
         state.powerId = power.id();
         save();
+        refreshHiddenArmor(ctx.getSource().getServer());
+        resyncArmor(ctx.getSource().getServer(), target);
         apply(target, power);
+        applyBody(target, power);
         announce(target, power, false);
         ctx.getSource().sendSuccess(() -> Component.literal(
                 "Set " + target.getName().getString() + " to " + power.name()), true);
@@ -209,19 +233,32 @@ public class RandomPowersMod implements ModInitializer {
     private static final EquipmentSlot[] ARMOR_SLOTS = {
             EquipmentSlot.HEAD, EquipmentSlot.CHEST, EquipmentSlot.LEGS, EquipmentSlot.FEET };
 
-    /** Vanilla invisibility still shows armor, so Ghosts can't keep it on. */
-    private static void stripArmor(ServerPlayer player) {
+    /** Called by the mixin: should this entity's armor be hidden from other players? */
+    public static boolean isArmorHidden(int entityId) {
+        return hiddenArmorIds.contains(entityId);
+    }
+
+    private void refreshHiddenArmor(MinecraftServer server) {
+        Set<Integer> ids = new HashSet<>();
+        for (ServerPlayer p : server.getPlayerList().getPlayers()) {
+            State state = states.get(p.getUUID());
+            if (state != null && "ghost".equals(state.powerId)) ids.add(p.getId());
+        }
+        hiddenArmorIds = ids;
+    }
+
+    /**
+     * Re-sends a player's armor to everyone else, so a power change (becoming or
+     * leaving Ghost) shows up right away. The mixin hides it if they are a Ghost.
+     */
+    private static void resyncArmor(MinecraftServer server, ServerPlayer target) {
+        List<Pair<EquipmentSlot, ItemStack>> list = new ArrayList<>();
         for (EquipmentSlot slot : ARMOR_SLOTS) {
-            ItemStack worn = player.getItemBySlot(slot);
-            if (worn.isEmpty()) continue;
-            if (player.getInventory().add(worn.copy())) {
-                player.setItemSlot(slot, ItemStack.EMPTY);
-                player.sendSystemMessage(Component.literal(
-                        "\u00a77Your armor slips off. Ghosts can't wear armor."));
-            } else {
-                player.sendSystemMessage(Component.literal(
-                        "\u00a77Your armor can't slip off: your inventory is full! Make room so you stay invisible."));
-            }
+            list.add(Pair.of(slot, target.getItemBySlot(slot).copy()));
+        }
+        ClientboundSetEquipmentPacket packet = new ClientboundSetEquipmentPacket(target.getId(), list);
+        for (ServerPlayer other : server.getPlayerList().getPlayers()) {
+            if (other != target) other.connection.send(packet);
         }
     }
 
@@ -238,66 +275,19 @@ public class RandomPowersMod implements ModInitializer {
                 "\u00a76\u00a7lYOUR POWER" + (returning ? "" : " (NEW)") + ": \u00a7r\u00a7e" + power.name()));
         player.sendSystemMessage(Component.literal("\u00a7a+ " + power.upside()));
         player.sendSystemMessage(Component.literal("\u00a7c- " + power.downside()));
+        Body body = bodies.get(power.id());
+        if (body != null) {
+            player.sendSystemMessage(Component.literal("\u00a7b~ Body: " + body.text()));
+        }
     }
 
     private static void apply(ServerPlayer player, Power power) {
-        // Potion effects are refreshed without particles or HUD clutter.
+        // ambient=true, visible=false: no particles or HUD clutter
         for (Holder<MobEffect> effect : power.buffs()) {
             player.addEffect(new MobEffectInstance(effect, 20 * 15, power.buffAmp(), true, false));
         }
         for (Holder<MobEffect> effect : power.debuffs()) {
             player.addEffect(new MobEffectInstance(effect, 20 * 15, power.debuffAmp(), true, false));
-        }
-        applyAttributes(player, power);
-    }
-
-    /** Direct attribute changes make each power affect the player's actual stats. */
-    private static Map<Holder<Attribute>, Double> attributeProfile(String id) {
-        Map<Holder<Attribute>, Double> a = new LinkedHashMap<>();
-        switch (id) {
-            case "speedster" -> { a.put(Attributes.MOVEMENT_SPEED, 0.16); a.put(Attributes.ATTACK_SPEED, 3.0); a.put(Attributes.ATTACK_DAMAGE, -2.0); a.put(Attributes.MAX_HEALTH, -4.0); }
-            case "kangaroo" -> { a.put(Attributes.MOVEMENT_SPEED, 0.08); a.put(Attributes.MAX_HEALTH, 4.0); a.put(Attributes.KNOCKBACK_RESISTANCE, -0.25); a.put(Attributes.ATTACK_DAMAGE, -1.0); }
-            case "tank" -> { a.put(Attributes.MAX_HEALTH, 40.0); a.put(Attributes.ARMOR, 16.0); a.put(Attributes.ARMOR_TOUGHNESS, 8.0); a.put(Attributes.KNOCKBACK_RESISTANCE, 0.8); a.put(Attributes.MOVEMENT_SPEED, -0.055); a.put(Attributes.ATTACK_SPEED, -1.0); }
-            case "cat_eyes" -> { a.put(Attributes.MOVEMENT_SPEED, 0.04); a.put(Attributes.ATTACK_DAMAGE, 3.0); a.put(Attributes.ATTACK_SPEED, 1.5); a.put(Attributes.MAX_HEALTH, -2.0); }
-            case "aquaman" -> { a.put(Attributes.MOVEMENT_SPEED, 0.04); a.put(Attributes.ATTACK_DAMAGE, 5.0); a.put(Attributes.ARMOR, 4.0); a.put(Attributes.MAX_HEALTH, -2.0); }
-            case "fire_walker" -> { a.put(Attributes.ATTACK_DAMAGE, 5.0); a.put(Attributes.MOVEMENT_SPEED, 0.06); a.put(Attributes.ARMOR_TOUGHNESS, 6.0); a.put(Attributes.MAX_HEALTH, -2.0); }
-            case "hulk" -> { a.put(Attributes.ATTACK_DAMAGE, 12.0); a.put(Attributes.MAX_HEALTH, 30.0); a.put(Attributes.ARMOR, 8.0); a.put(Attributes.ATTACK_SPEED, -1.5); a.put(Attributes.MOVEMENT_SPEED, -0.045); }
-            case "wolverine" -> { a.put(Attributes.MAX_HEALTH, 24.0); a.put(Attributes.ARMOR, 8.0); a.put(Attributes.ATTACK_DAMAGE, 5.0); a.put(Attributes.MOVEMENT_SPEED, -0.02); }
-            case "ghost" -> { a.put(Attributes.MOVEMENT_SPEED, 0.10); a.put(Attributes.ATTACK_SPEED, 2.0); a.put(Attributes.ATTACK_DAMAGE, 3.0); a.put(Attributes.MAX_HEALTH, -6.0); a.put(Attributes.ARMOR, -8.0); }
-            case "lucky_charm" -> { a.put(Attributes.ATTACK_DAMAGE, 4.0); a.put(Attributes.MAX_HEALTH, 8.0); a.put(Attributes.MOVEMENT_SPEED, 0.04); a.put(Attributes.ARMOR, -2.0); }
-            case "cheetah" -> { a.put(Attributes.MOVEMENT_SPEED, 0.20); a.put(Attributes.ATTACK_SPEED, 2.0); a.put(Attributes.ATTACK_DAMAGE, -1.0); a.put(Attributes.MAX_HEALTH, -4.0); }
-            case "rabbit" -> { a.put(Attributes.MOVEMENT_SPEED, 0.12); a.put(Attributes.MAX_HEALTH, -4.0); a.put(Attributes.ATTACK_DAMAGE, -2.0); a.put(Attributes.KNOCKBACK_RESISTANCE, -0.3); }
-            case "miner" -> { a.put(Attributes.ATTACK_DAMAGE, 4.0); a.put(Attributes.ARMOR, 6.0); a.put(Attributes.MAX_HEALTH, 8.0); a.put(Attributes.MOVEMENT_SPEED, -0.04); }
-            case "berserker" -> { a.put(Attributes.ATTACK_DAMAGE, 14.0); a.put(Attributes.ATTACK_SPEED, 2.0); a.put(Attributes.MAX_HEALTH, 8.0); a.put(Attributes.ARMOR, -8.0); a.put(Attributes.KNOCKBACK_RESISTANCE, -0.4); }
-            case "turtle" -> { a.put(Attributes.MAX_HEALTH, 30.0); a.put(Attributes.ARMOR, 12.0); a.put(Attributes.ARMOR_TOUGHNESS, 10.0); a.put(Attributes.KNOCKBACK_RESISTANCE, 1.0); a.put(Attributes.MOVEMENT_SPEED, -0.075); a.put(Attributes.ATTACK_SPEED, -1.0); }
-            case "plant" -> { a.put(Attributes.MAX_HEALTH, 20.0); a.put(Attributes.ARMOR, 8.0); a.put(Attributes.ARMOR_TOUGHNESS, 4.0); a.put(Attributes.MOVEMENT_SPEED, -0.09); a.put(Attributes.ATTACK_DAMAGE, -3.0); }
-            case "phoenix" -> { a.put(Attributes.MOVEMENT_SPEED, 0.08); a.put(Attributes.ATTACK_DAMAGE, 6.0); a.put(Attributes.MAX_HEALTH, 12.0); a.put(Attributes.ARMOR, 4.0); }
-            case "merchant" -> { a.put(Attributes.MAX_HEALTH, 12.0); a.put(Attributes.ARMOR, 6.0); a.put(Attributes.ATTACK_DAMAGE, -3.0); a.put(Attributes.ATTACK_SPEED, -0.5); }
-            case "monk" -> { a.put(Attributes.ATTACK_DAMAGE, 5.0); a.put(Attributes.MOVEMENT_SPEED, 0.07); a.put(Attributes.MAX_HEALTH, 12.0); a.put(Attributes.ARMOR, 4.0); }
-            case "sea_lord" -> { a.put(Attributes.ATTACK_DAMAGE, 7.0); a.put(Attributes.MOVEMENT_SPEED, 0.05); a.put(Attributes.MAX_HEALTH, 10.0); a.put(Attributes.ARMOR, 6.0); a.put(Attributes.KNOCKBACK_RESISTANCE, 0.35); }
-        }
-        return a;
-    }
-
-    private static ResourceLocation modifierId(String powerId, Holder<Attribute> attribute) {
-        String path = attribute.unwrapKey().map(key -> key.location().getPath()).orElse("attribute");
-        return ResourceLocation.fromNamespaceAndPath("random_powers", powerId + "_" + path);
-    }
-
-    private static void applyAttributes(ServerPlayer player, Power power) {
-        for (Map.Entry<Holder<Attribute>, Double> entry : attributeProfile(power.id()).entrySet()) {
-            var instance = player.getAttribute(entry.getKey());
-            if (instance == null) continue;
-            ResourceLocation id = modifierId(power.id(), entry.getKey());
-            instance.removeModifier(id);
-            instance.addTransientModifier(new AttributeModifier(id, entry.getValue(), AttributeModifier.Operation.ADD_VALUE));
-        }
-    }
-
-    private static void removeAttributes(ServerPlayer player, Power power) {
-        for (Holder<Attribute> attribute : attributeProfile(power.id()).keySet()) {
-            var instance = player.getAttribute(attribute);
-            if (instance != null) instance.removeModifier(modifierId(power.id(), attribute));
         }
     }
 
@@ -306,7 +296,23 @@ public class RandomPowersMod implements ModInitializer {
         if (old == null) return;
         for (Holder<MobEffect> effect : old.buffs()) player.removeEffect(effect);
         for (Holder<MobEffect> effect : old.debuffs()) player.removeEffect(effect);
-        removeAttributes(player, old);
+        Body body = bodies.get(old.id());
+        if (body == null) return;
+        for (Mod mod : body.mods()) {
+            AttributeInstance inst = player.getAttribute(mod.attribute());
+            if (inst != null) inst.removeModifier(mod.id());
+        }
+    }
+
+    /** Adds this power's attribute changes (size, health, jump...) if they are not on yet. */
+    private void applyBody(ServerPlayer player, Power power) {
+        Body body = bodies.get(power.id());
+        if (body == null) return;
+        for (Mod mod : body.mods()) {
+            AttributeInstance inst = player.getAttribute(mod.attribute());
+            if (inst == null || inst.getModifier(mod.id()) != null) continue;
+            inst.addTransientModifier(new AttributeModifier(mod.id(), mod.amount(), mod.op()));
+        }
     }
 
     // ---------------------------------------------------------------- saving
@@ -345,6 +351,70 @@ public class RandomPowersMod implements ModInitializer {
         }
     }
 
+    // ---------------------------------------------------------------- bodies
+
+    private static Mod mod(String key, Holder<Attribute> attribute, AttributeModifier.Operation op, double amount) {
+        return new Mod(Identifier.fromNamespaceAndPath("random_powers", "power_" + key), attribute, amount, op);
+    }
+
+    private void body(String powerId, String text, Mod... mods) {
+        bodies.put(powerId, new Body(text, List.of(mods)));
+    }
+
+    private void registerBodies() {
+        body("speedster", "Slim and light on your feet.",
+                mod("speed", Attributes.MOVEMENT_SPEED, MULT, 0.25), mod("scale", Attributes.SCALE, MULT, -0.1));
+        body("kangaroo", "Strong legs: super jumps and no fall damage from short drops.",
+                mod("jump", Attributes.JUMP_STRENGTH, MULT, 0.5), mod("fall", Attributes.SAFE_FALL_DISTANCE, ADD, 5));
+        body("tank", "Huge, heavy and hard to push around.",
+                mod("scale", Attributes.SCALE, MULT, 0.3), mod("health", Attributes.MAX_HEALTH, ADD, 10),
+                mod("armor", Attributes.ARMOR, ADD, 4), mod("kb", Attributes.KNOCKBACK_RESISTANCE, ADD, 0.5));
+        body("cat_eyes", "Small and quick like a cat.",
+                mod("scale", Attributes.SCALE, MULT, -0.25), mod("speed", Attributes.MOVEMENT_SPEED, MULT, 0.1),
+                mod("step", Attributes.STEP_HEIGHT, ADD, 0.4));
+        body("aquaman", "Built for the water.",
+                mod("water", Attributes.WATER_MOVEMENT_EFFICIENCY, ADD, 0.6), mod("oxygen", Attributes.OXYGEN_BONUS, ADD, 5));
+        body("fire_walker", "Burning hot fists.",
+                mod("attack", Attributes.ATTACK_DAMAGE, ADD, 2));
+        body("hulk", "Giant, strong and long-armed.",
+                mod("scale", Attributes.SCALE, MULT, 0.5), mod("health", Attributes.MAX_HEALTH, ADD, 6),
+                mod("attack", Attributes.ATTACK_DAMAGE, ADD, 3), mod("kb", Attributes.KNOCKBACK_RESISTANCE, ADD, 0.3),
+                mod("reach", Attributes.ENTITY_INTERACTION_RANGE, ADD, 1));
+        body("wolverine", "Claws: you hit faster and harder.",
+                mod("attack", Attributes.ATTACK_DAMAGE, ADD, 2), mod("attack_speed", Attributes.ATTACK_SPEED, ADD, 1.5));
+        body("ghost", "Light as air: floaty falls and a bit quicker.",
+                mod("gravity", Attributes.GRAVITY, MULT, -0.4), mod("fall", Attributes.SAFE_FALL_DISTANCE, ADD, 3),
+                mod("speed", Attributes.MOVEMENT_SPEED, MULT, 0.15));
+        body("lucky_charm", "Pure luck.",
+                mod("luck", Attributes.LUCK, ADD, 3));
+        body("cheetah", "Lean sprinter.",
+                mod("speed", Attributes.MOVEMENT_SPEED, MULT, 0.4), mod("jump", Attributes.JUMP_STRENGTH, MULT, 0.2));
+        body("rabbit", "Tiny and springy.",
+                mod("scale", Attributes.SCALE, MULT, -0.35), mod("jump", Attributes.JUMP_STRENGTH, MULT, 0.4),
+                mod("speed", Attributes.MOVEMENT_SPEED, MULT, 0.15), mod("step", Attributes.STEP_HEIGHT, ADD, 0.4));
+        body("miner", "Short and stocky: you break blocks faster.",
+                mod("scale", Attributes.SCALE, MULT, -0.15), mod("break_speed", Attributes.BLOCK_BREAK_SPEED, ADD, 1.0));
+        body("berserker", "Bigger and angrier.",
+                mod("scale", Attributes.SCALE, MULT, 0.15), mod("attack", Attributes.ATTACK_DAMAGE, ADD, 4),
+                mod("attack_speed", Attributes.ATTACK_SPEED, ADD, 1));
+        body("turtle", "Hard shell: low, tough and hard to knock back.",
+                mod("scale", Attributes.SCALE, MULT, -0.2), mod("armor", Attributes.ARMOR, ADD, 6),
+                mod("kb", Attributes.KNOCKBACK_RESISTANCE, ADD, 0.6), mod("health", Attributes.MAX_HEALTH, ADD, 4));
+        body("plant", "Tall and sturdy.",
+                mod("scale", Attributes.SCALE, MULT, 0.2), mod("health", Attributes.MAX_HEALTH, ADD, 4));
+        body("phoenix", "Light wings: floaty jumps and soft landings.",
+                mod("gravity", Attributes.GRAVITY, MULT, -0.25), mod("jump", Attributes.JUMP_STRENGTH, MULT, 0.3),
+                mod("fall", Attributes.SAFE_FALL_DISTANCE, ADD, 10));
+        body("merchant", "Long reach for grabbing deals.",
+                mod("block_reach", Attributes.BLOCK_INTERACTION_RANGE, ADD, 2),
+                mod("reach", Attributes.ENTITY_INTERACTION_RANGE, ADD, 1));
+        body("monk", "Fit and focused.",
+                mod("speed", Attributes.MOVEMENT_SPEED, MULT, 0.1), mod("attack", Attributes.ATTACK_DAMAGE, ADD, 1),
+                mod("health", Attributes.MAX_HEALTH, ADD, 2));
+        body("sea_lord", "Lord of the deep.",
+                mod("water", Attributes.WATER_MOVEMENT_EFFICIENCY, ADD, 1.0), mod("oxygen", Attributes.OXYGEN_BONUS, ADD, 10));
+    }
+
     // ---------------------------------------------------------------- powers
 
     private void add(String name, String upside, List<Holder<MobEffect>> buffs, int buffAmp,
@@ -354,116 +424,65 @@ public class RandomPowersMod implements ModInitializer {
     }
 
     private void registerPowers() {
-        // Every power is intentionally overpowered, but comes with a serious drawback.
-        add("Speedster", "Blinding speed and lightning-fast movement.", List.of(MobEffects.SPEED), 5,
-                "Your body struggles to keep up: extreme weakness and constant hunger.",
-                List.of(MobEffects.WEAKNESS, MobEffects.HUNGER), 2);
+        add("Speedster", "You're way faster than everyone.", List.of(MobEffects.SPEED), 2,
+                "Your punches are weak.", List.of(MobEffects.WEAKNESS), 0);
 
-        add("Kangaroo", "Massive jumps, slow falling, and high mobility.",
-                List.of(MobEffects.JUMP_BOOST, MobEffects.SLOW_FALLING, MobEffects.SPEED), 5,
-                "Your legs are exhausted: severe slowness and hunger.",
-                List.of(MobEffects.SLOWNESS, MobEffects.HUNGER), 2);
+        add("Kangaroo", "Huge jumps and soft landings.", List.of(MobEffects.JUMP_BOOST, MobEffects.SLOW_FALLING), 3,
+                "All that bouncing makes you starving.", List.of(MobEffects.HUNGER), 1);
 
-        add("Tank", "Massive health, extreme resistance, and powerful attacks.",
-                List.of(MobEffects.HEALTH_BOOST, MobEffects.RESISTANCE, MobEffects.STRENGTH), 3,
-                "You're incredibly slow and terrible at mining.",
-                List.of(MobEffects.SLOWNESS, MobEffects.MINING_FATIGUE), 2);
+        add("Tank", "Extra hearts and damage resistance.", List.of(MobEffects.HEALTH_BOOST, MobEffects.RESISTANCE), 2,
+                "You move like a boulder.", List.of(MobEffects.SLOWNESS), 0);
 
-        add("Cat Eyes", "Permanent night vision, speed, and enhanced combat senses.",
-                List.of(MobEffects.NIGHT_VISION, MobEffects.SPEED, MobEffects.STRENGTH), 2,
-                "Bright-light sensitivity leaves you weak and exhausted.",
-                List.of(MobEffects.WEAKNESS), 2);
+        add("Cat Eyes", "You see perfectly in the dark.", List.of(MobEffects.NIGHT_VISION), 0,
+                "Paws can't hold a pickaxe well.", List.of(MobEffects.MINING_FATIGUE), 0);
 
-        add("Aquaman", "Breathe underwater, swim extremely fast, and hit harder.",
-                List.of(MobEffects.WATER_BREATHING, MobEffects.DOLPHINS_GRACE, MobEffects.CONDUIT_POWER,
-                        MobEffects.STRENGTH), 3,
-                "On land you become slow, weak, and constantly hungry.",
-                List.of(MobEffects.SLOWNESS, MobEffects.WEAKNESS, MobEffects.HUNGER), 2);
+        add("Aquaman", "Breathe underwater and swim like a dolphin.", List.of(MobEffects.WATER_BREATHING, MobEffects.DOLPHINS_GRACE), 0,
+                "Dry land makes you weak.", List.of(MobEffects.WEAKNESS), 1);
 
-        add("Fire Walker", "Complete fire protection, strength, and fast movement.",
-                List.of(MobEffects.FIRE_RESISTANCE, MobEffects.STRENGTH, MobEffects.SPEED), 3,
-                "Your body burns through energy and you struggle to work.",
-                List.of(MobEffects.HUNGER, MobEffects.MINING_FATIGUE), 2);
+        add("Fire Walker", "Fire and lava can't hurt you.", List.of(MobEffects.FIRE_RESISTANCE), 0,
+                "Being this hot burns calories.", List.of(MobEffects.HUNGER), 0);
 
-        add("Hulk", "Incredible strength, haste, resistance, and extra health.",
-                List.of(MobEffects.STRENGTH, MobEffects.HASTE, MobEffects.RESISTANCE,
-                        MobEffects.HEALTH_BOOST), 3,
-                "You are always starving and move painfully slowly.",
-                List.of(MobEffects.HUNGER, MobEffects.SLOWNESS), 2);
+        add("Hulk", "Hit hard and mine fast.", List.of(MobEffects.STRENGTH, MobEffects.HASTE), 1,
+                "HULK HUNGRY. HULK ALWAYS HUNGRY.", List.of(MobEffects.HUNGER), 2);
 
-        add("Wolverine", "Rapid regeneration, extra health, resistance, and strength.",
-                List.of(MobEffects.REGENERATION, MobEffects.HEALTH_BOOST, MobEffects.RESISTANCE,
-                        MobEffects.STRENGTH), 3,
-                "Your healing drains you: weakness, hunger, and mining fatigue.",
-                List.of(MobEffects.WEAKNESS, MobEffects.HUNGER, MobEffects.MINING_FATIGUE), 2);
+        add("Wolverine", "You heal constantly.", List.of(MobEffects.REGENERATION), 1,
+                "Healing takes all your strength.", List.of(MobEffects.WEAKNESS), 1);
 
-        add("Ghost", "Full invisibility, speed, night vision, and strength.",
-                List.of(MobEffects.INVISIBILITY, MobEffects.SPEED, MobEffects.NIGHT_VISION,
-                        MobEffects.STRENGTH), 2,
-                "You're haunted by darkness and weakness; armor still slips off.",
-                List.of(MobEffects.DARKNESS, MobEffects.WEAKNESS), 1);
+        add("Ghost", "Nobody can see you, and nobody can see your armor either.", List.of(MobEffects.INVISIBILITY), 0,
+                "You're haunted by gloom. Your vision keeps fading to dark.", List.of(MobEffects.DARKNESS), 0);
 
-        add("Lucky Charm", "Extreme luck, strength, speed, and better survival.",
-                List.of(MobEffects.LUCK, MobEffects.STRENGTH, MobEffects.SPEED,
-                        MobEffects.REGENERATION), 3,
-                "Your luck comes at a cost: severe mining fatigue.",
-                List.of(MobEffects.MINING_FATIGUE), 2);
+        add("Lucky Charm", "Better loot luck.", List.of(MobEffects.LUCK), 2,
+                "Luck has no time for hard work.", List.of(MobEffects.MINING_FATIGUE), 0);
 
-        add("Cheetah", "Ridiculous speed with strength and jump boost.",
-                List.of(MobEffects.SPEED, MobEffects.STRENGTH, MobEffects.JUMP_BOOST), 5,
-                "You burn through food and can barely hit anything accurately.",
-                List.of(MobEffects.HUNGER, MobEffects.WEAKNESS), 2);
+        // ---- new powers ----
+        add("Cheetah", "Absurdly fast.", List.of(MobEffects.SPEED), 3,
+                "Sprinting burns through your food.", List.of(MobEffects.HUNGER), 1);
 
-        add("Rabbit", "Very high speed, huge jumps, and slow falling.",
-                List.of(MobEffects.SPEED, MobEffects.JUMP_BOOST, MobEffects.SLOW_FALLING), 4,
-                "Your tiny frame is fragile: weakness and low resistance.",
-                List.of(MobEffects.WEAKNESS, MobEffects.MINING_FATIGUE), 2);
+        add("Rabbit", "Quick and bouncy.", List.of(MobEffects.SPEED, MobEffects.JUMP_BOOST), 1,
+                "Tiny paws, tiny punches.", List.of(MobEffects.WEAKNESS), 0);
 
-        add("Miner", "Extreme haste, night vision, strength, and resistance.",
-                List.of(MobEffects.HASTE, MobEffects.NIGHT_VISION, MobEffects.STRENGTH,
-                        MobEffects.RESISTANCE), 3,
-                "Cave life has wrecked your legs and appetite.",
-                List.of(MobEffects.SLOWNESS, MobEffects.HUNGER), 2);
+        add("Miner", "Dig like crazy and see in the dark.", List.of(MobEffects.HASTE, MobEffects.NIGHT_VISION), 2,
+                "Short legs from all those caves.", List.of(MobEffects.SLOWNESS), 0);
 
-        add("Berserker", "Devastating strength, speed, and regeneration.",
-                List.of(MobEffects.STRENGTH, MobEffects.SPEED, MobEffects.REGENERATION), 4,
-                "Your rage makes you clumsy, starving, and slow to mine.",
-                List.of(MobEffects.HUNGER, MobEffects.MINING_FATIGUE), 2);
+        add("Berserker", "Hit like a truck.", List.of(MobEffects.STRENGTH), 2,
+                "Rage blurs your vision.", List.of(MobEffects.NAUSEA), 0);
 
-        add("Turtle", "Huge resistance, extra health, water breathing, and regeneration.",
-                List.of(MobEffects.RESISTANCE, MobEffects.HEALTH_BOOST, MobEffects.WATER_BREATHING,
-                        MobEffects.REGENERATION), 3,
-                "Your shell weighs you down and makes mining difficult.",
-                List.of(MobEffects.SLOWNESS, MobEffects.MINING_FATIGUE), 3);
+        add("Turtle", "Very tough and you can breathe underwater.", List.of(MobEffects.RESISTANCE, MobEffects.WATER_BREATHING), 2,
+                "Very, very slow.", List.of(MobEffects.SLOWNESS), 2);
 
-        add("Plant", "Constant regeneration, saturation, resistance, and extra health.",
-                List.of(MobEffects.SATURATION, MobEffects.REGENERATION, MobEffects.RESISTANCE,
-                        MobEffects.HEALTH_BOOST), 2,
-                "You're rooted in place: extreme slowness and weakness.",
-                List.of(MobEffects.SLOWNESS, MobEffects.WEAKNESS), 3);
+        add("Plant", "Never hungry, slowly heal.", List.of(MobEffects.SATURATION, MobEffects.REGENERATION), 0,
+                "Frail and floppy.", List.of(MobEffects.WEAKNESS), 1);
 
-        add("Phoenix", "Fireproof, powerful regeneration, strength, and flight-like mobility.",
-                List.of(MobEffects.FIRE_RESISTANCE, MobEffects.REGENERATION, MobEffects.STRENGTH,
-                        MobEffects.SLOW_FALLING, MobEffects.SPEED), 3,
-                "Your fiery energy leaves you starving and unable to mine properly.",
-                List.of(MobEffects.HUNGER, MobEffects.MINING_FATIGUE), 2);
+        add("Phoenix", "Fireproof and you heal.", List.of(MobEffects.FIRE_RESISTANCE, MobEffects.REGENERATION), 0,
+                "Wings are bad at digging.", List.of(MobEffects.MINING_FATIGUE), 0);
 
-        add("Merchant", "Huge villager discounts, luck, regeneration, and resistance.",
-                List.of(MobEffects.HERO_OF_THE_VILLAGE, MobEffects.LUCK, MobEffects.REGENERATION,
-                        MobEffects.RESISTANCE), 3,
-                "You're unlucky in combat and too distracted to mine.",
-                List.of(MobEffects.UNLUCK, MobEffects.MINING_FATIGUE), 2);
+        add("Merchant", "Villagers give you huge discounts.", List.of(MobEffects.HERO_OF_THE_VILLAGE), 4,
+                "Terrible luck with everything else.", List.of(MobEffects.UNLUCK), 2);
 
-        add("Monk", "A powerful all-rounder with strength, speed, regeneration, and resistance.",
-                List.of(MobEffects.STRENGTH, MobEffects.SPEED, MobEffects.REGENERATION,
-                        MobEffects.RESISTANCE, MobEffects.JUMP_BOOST), 2,
-                "Your strict training leaves you hungry, weak, and slow to mine.",
-                List.of(MobEffects.HUNGER, MobEffects.WEAKNESS, MobEffects.MINING_FATIGUE), 2);
+        add("Monk", "Balanced: a bit stronger, faster and healthier.", List.of(MobEffects.STRENGTH, MobEffects.SPEED, MobEffects.REGENERATION), 0,
+                "Fasting makes you hungry.", List.of(MobEffects.HUNGER), 0);
 
-        add("Sea Lord", "Conduit power, dolphin speed, water breathing, strength, and resistance.",
-                List.of(MobEffects.CONDUIT_POWER, MobEffects.DOLPHINS_GRACE, MobEffects.WATER_BREATHING,
-                        MobEffects.STRENGTH, MobEffects.RESISTANCE), 3,
-                "Away from water you're weak, slow, and constantly hungry.",
-                List.of(MobEffects.WEAKNESS, MobEffects.SLOWNESS, MobEffects.HUNGER), 2);
+        add("Sea Lord", "Conduit power and dolphin speed in water.", List.of(MobEffects.CONDUIT_POWER, MobEffects.DOLPHINS_GRACE), 0,
+                "Landlubbers are weak.", List.of(MobEffects.WEAKNESS), 0);
     }
 }
