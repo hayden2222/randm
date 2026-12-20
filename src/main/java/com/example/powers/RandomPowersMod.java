@@ -91,6 +91,8 @@ public class RandomPowersMod implements ModInitializer {
 
     private record Ability(String text, int cooldownSeconds, Action action) {}
 
+    private record Ultimate(String text, int cooldownSeconds, Action action) {}
+
     private static final AttributeModifier.Operation ADD = AttributeModifier.Operation.ADD_VALUE;
     private static final AttributeModifier.Operation MULT = AttributeModifier.Operation.ADD_MULTIPLIED_BASE;
 
@@ -102,6 +104,12 @@ public class RandomPowersMod implements ModInitializer {
     private final Map<String, Power> powers = new LinkedHashMap<>();
     private final Map<String, Body> bodies = new HashMap<>();
     private final Map<String, Ability> abilities = new HashMap<>();
+    private final Map<String, String> passives = new HashMap<>();
+    private final Map<String, Ultimate> ultimates = new HashMap<>();
+    private final Map<UUID, Long> ultNextUse = new HashMap<>();
+    private final List<Holder<MobEffect>> goodEffects = List.of(
+            MobEffects.SPEED, MobEffects.STRENGTH, MobEffects.JUMP_BOOST, MobEffects.RESISTANCE,
+            MobEffects.REGENERATION, MobEffects.HASTE, MobEffects.FIRE_RESISTANCE, MobEffects.NIGHT_VISION);
     private final Map<UUID, Long> nextUse = new HashMap<>();
     private final Map<UUID, Long> phoenixReady = new HashMap<>();
     private final Set<UUID> pendingEnd = new HashSet<>();
@@ -120,6 +128,8 @@ public class RandomPowersMod implements ModInitializer {
         registerPowers();
         registerBodies();
         registerAbilities();
+        registerUltimates();
+        registerPassiveTexts();
 
         saveFile = FabricLoader.getInstance().getConfigDir().resolve("random_powers.properties");
         load();
@@ -153,7 +163,7 @@ public class RandomPowersMod implements ModInitializer {
             boolean refreshEffects = tickCounter >= 100;
             if (refreshEffects) tickCounter = 0;
             for (ServerPlayer p : new ArrayList<>(server.getPlayerList().getPlayers())) {
-                if (pendingEnd.remove(p.getUUID())) sendToOuterEnd(p, server);
+                if (p.isAlive() && pendingEnd.remove(p.getUUID())) sendToOuterEnd(p, server);
                 State state = states.get(p.getUUID());
                 if (state == null) continue;
                 Power power = powers.get(state.powerId);
@@ -165,6 +175,11 @@ public class RandomPowersMod implements ModInitializer {
                 if (ready != null && System.currentTimeMillis() >= ready) {
                     nextUse.remove(p.getUUID());
                     p.sendSystemMessage(Component.literal("\u00a7aYour ability is ready! \u00a77/ability"));
+                }
+                Long ultReady = ultNextUse.get(p.getUUID());
+                if (ultReady != null && System.currentTimeMillis() >= ultReady) {
+                    ultNextUse.remove(p.getUUID());
+                    p.sendSystemMessage(Component.literal("\u00a7c\u00a7lYour ULTIMATE is ready! \u00a7r\u00a77/ultimate"));
                 }
             }
         });
@@ -181,12 +196,38 @@ public class RandomPowersMod implements ModInitializer {
             }
         });
 
-        // Fire Walker: everything you hit catches fire.
+        // On-hit passives.
         AttackEntityCallback.EVENT.register((player, world, hand, entity, hit) -> {
-            if (player instanceof ServerPlayer sp && (powerIdOf(sp).equals("fire_walker") || powerIdOf(sp).equals("dragon"))) {
+            if (!(player instanceof ServerPlayer sp)) return InteractionResult.PASS;
+            String id = powerIdOf(sp);
+            if (id.equals("fire_walker") || id.equals("dragon")) {
                 entity.igniteForSeconds(5.0F);
+            } else if (entity instanceof LivingEntity target) {
+                switch (id) {
+                    case "cat_eyes" -> fx(target, MobEffects.SLOWNESS, 3, 0);
+                    case "spider" -> fx(target, MobEffects.POISON, 4, 0);
+                    case "zombie" -> fx(target, MobEffects.HUNGER, 6, 1);
+                    case "wizard" -> fx(target, MobEffects.GLOWING, 6, 0);
+                    case "ninja" -> fx(sp, MobEffects.SPEED, 3, 1);
+                    default -> { }
+                }
             }
             return InteractionResult.PASS;
+        });
+
+        // When-hurt passives.
+        ServerLivingEntityEvents.ALLOW_DAMAGE.register((entity, source, amount) -> {
+            if (!(entity instanceof ServerPlayer sp)) return true;
+            switch (powerIdOf(sp)) {
+                case "hulk" -> fx(sp, MobEffects.STRENGTH, 6, 2);
+                case "turtle" -> fx(sp, MobEffects.RESISTANCE, 3, 1);
+                case "rabbit" -> fx(sp, MobEffects.SPEED, 5, 2);
+                case "enderman" -> {
+                    if (random.nextInt(5) == 0) blink(sp);
+                }
+                default -> { }
+            }
+            return true;
         });
 
         // Wolverine heals on kills, Berserker gets pumped up on kills.
@@ -197,6 +238,10 @@ public class RandomPowersMod implements ModInitializer {
                 killer.heal(6.0F);
             } else if (id.equals("vampire")) {
                 killer.heal(8.0F);
+            } else if (id.equals("lucky_charm") && random.nextInt(100) < 15) {
+                giveItem(killer, randomLoot());
+            } else if (id.equals("merchant") && random.nextInt(100) < 25) {
+                giveItem(killer, new ItemStack(Items.EMERALD, 1));
             } else if (id.equals("berserker")) {
                 fx(killer, MobEffects.STRENGTH, 10, 2);
                 fx(killer, MobEffects.SPEED, 10, 1);
@@ -236,11 +281,14 @@ public class RandomPowersMod implements ModInitializer {
         CommandRegistrationCallback.EVENT.register((dispatcher, registryAccess, environment) -> {
             // /ability  (anyone): use your power's active ability
             dispatcher.register(Commands.literal("ability").executes(ctx -> useAbility(ctx)));
+            // /ultimate  (anyone): your power's big move, with a long cooldown
+            dispatcher.register(Commands.literal("ultimate").executes(ctx -> useUltimate(ctx)));
             dispatcher.register(Commands.literal("power")
                         // /power  (anyone)
                         .executes(ctx -> showOwn(ctx))
                         // /power ability  (anyone)
                         .then(Commands.literal("ability").executes(ctx -> useAbility(ctx)))
+                        .then(Commands.literal("ultimate").executes(ctx -> useUltimate(ctx)))
                         // /power who  (anyone)
                         .then(Commands.literal("who").executes(ctx -> who(ctx)))
                         // /power list  (anyone)
@@ -295,6 +343,31 @@ public class RandomPowersMod implements ModInitializer {
         return 1;
     }
 
+    private int useUltimate(CommandContext<CommandSourceStack> ctx) throws CommandSyntaxException {
+        ServerPlayer p = ctx.getSource().getPlayerOrException();
+        Power power = powers.get(powerIdOf(p));
+        Ultimate ult = power == null ? null : ultimates.get(power.id());
+        if (ult == null) {
+            ctx.getSource().sendFailure(Component.literal("Your power has no ultimate."));
+            return 0;
+        }
+        long now = System.currentTimeMillis();
+        long ready = ultNextUse.getOrDefault(p.getUUID(), 0L);
+        if (now < ready) {
+            long left = (ready - now + 999) / 1000;
+            ctx.getSource().sendFailure(Component.literal(
+                    "Ultimate ready in " + (left / 60) + "m " + (left % 60) + "s."));
+            return 0;
+        }
+        ultNextUse.put(p.getUUID(), now + ult.cooldownSeconds() * 1000L);
+        ult.action().run(p, ctx.getSource().getServer());
+        String title = ult.text().substring(0, ult.text().indexOf(':'));
+        ctx.getSource().getServer().getPlayerList().broadcastSystemMessage(Component.literal(
+                "\u00a7c\u00a7lULTIMATE! \u00a7r\u00a7e" + p.getName().getString()
+                        + " \u00a77unleashed \u00a76" + title + "\u00a77!"), false);
+        return 1;
+    }
+
     private int who(CommandContext<CommandSourceStack> ctx) {
         StringBuilder sb = new StringBuilder("\u00a76Who has what:");
         for (ServerPlayer p : ctx.getSource().getServer().getPlayerList().getPlayers()) {
@@ -323,6 +396,7 @@ public class RandomPowersMod implements ModInitializer {
         State state = states.computeIfAbsent(target.getUUID(), k -> new State());
         clearEffects(target, state);
         nextUse.remove(target.getUUID());
+        ultNextUse.remove(target.getUUID());
         state.powerId = randomPower(state.powerId).id();
         save();
         Power power = powers.get(state.powerId);
@@ -347,6 +421,7 @@ public class RandomPowersMod implements ModInitializer {
         State state = states.computeIfAbsent(target.getUUID(), k -> new State());
         clearEffects(target, state);
         nextUse.remove(target.getUUID());
+        ultNextUse.remove(target.getUUID());
         state.powerId = power.id();
         save();
         refreshHiddenArmor(ctx.getSource().getServer());
@@ -439,10 +514,19 @@ public class RandomPowersMod implements ModInitializer {
         if (body != null) {
             player.sendSystemMessage(Component.literal("\u00a7b~ Body: " + body.text()));
         }
+        String passive = passives.get(power.id());
+        if (passive != null) {
+            player.sendSystemMessage(Component.literal("\u00a7d* Passive: " + passive));
+        }
         Ability ability = abilities.get(power.id());
         if (ability != null) {
             player.sendSystemMessage(Component.literal("\u00a7e! /ability (" + ability.cooldownSeconds()
                     + "s cooldown): " + ability.text()));
+        }
+        Ultimate ultimate = ultimates.get(power.id());
+        if (ultimate != null) {
+            player.sendSystemMessage(Component.literal("\u00a7c!! /ultimate (" + ultimate.cooldownSeconds() / 60
+                    + " min cooldown): " + ultimate.text()));
         }
     }
 
@@ -531,6 +615,31 @@ public class RandomPowersMod implements ModInitializer {
                     fx(player, MobEffects.REGENERATION, 4, 1);
                 }
             }
+            case "speedster" -> {
+                if (player.isSprinting()) {
+                    fx(player, MobEffects.SPEED, 3, 4);
+                    fx(player, MobEffects.HASTE, 3, 2);
+                }
+            }
+            case "cheetah" -> {
+                if (player.isSprinting()) fx(player, MobEffects.SPEED, 3, 5);
+            }
+            case "kangaroo" -> {
+                if (player.isSprinting()) fx(player, MobEffects.JUMP_BOOST, 3, 5);
+            }
+            case "tank" -> {
+                if (player.getHealth() < player.getMaxHealth() / 2.0F) fx(player, MobEffects.RESISTANCE, 4, 1);
+            }
+            case "angel" -> {
+                for (LivingEntity e : nearby(player, 6.0)) {
+                    if (e instanceof ServerPlayer) fx(e, MobEffects.REGENERATION, 3, 0);
+                }
+            }
+            case "jester" -> {
+                if (random.nextInt(30) == 0) {
+                    fx(player, goodEffects.get(random.nextInt(goodEffects.size())), 8, 1);
+                }
+            }
             case "dragon" -> {
                 // In the End the Dragon is unstoppable.
                 if (player.level().dimension() == Level.END) {
@@ -597,6 +706,27 @@ public class RandomPowersMod implements ModInitializer {
         }
     }
 
+    private ItemStack randomLoot() {
+        ItemStack[] loot = {
+                new ItemStack(Items.DIAMOND, 1), new ItemStack(Items.EMERALD, 3),
+                new ItemStack(Items.GOLDEN_APPLE, 1), new ItemStack(Items.GOLD_INGOT, 4),
+                new ItemStack(Items.IRON_INGOT, 6), new ItemStack(Items.COOKED_BEEF, 8),
+                new ItemStack(Items.EXPERIENCE_BOTTLE, 5) };
+        return loot[random.nextInt(loot.length)];
+    }
+
+    private void ultimate(String powerId, String text, int cooldownSeconds, Action action) {
+        ultimates.put(powerId, new Ultimate(text, cooldownSeconds, action));
+    }
+
+    private static List<ServerPlayer> playersNear(ServerPlayer p, MinecraftServer server, double radius) {
+        List<ServerPlayer> result = new ArrayList<>();
+        for (ServerPlayer other : server.getPlayerList().getPlayers()) {
+            if (other.level() == p.level() && other.distanceToSqr(p) <= radius * radius) result.add(other);
+        }
+        return result;
+    }
+
     private void ability(String powerId, String text, int cooldownSeconds, Action action) {
         abilities.put(powerId, new Ability(text, cooldownSeconds, action));
     }
@@ -647,20 +777,14 @@ public class RandomPowersMod implements ModInitializer {
         ability("ghost", "Haunting: everything within 8 blocks gets Nausea, Weakness II and Slowness II for 6 seconds, and you get Speed IV.", 30, (p, server) -> {
             for (LivingEntity e : nearby(p, 8.0)) {
                 fx(e, MobEffects.NAUSEA, 6, 0);
-                fx(e, MobEffects.WEAKNESS, 6, 1);
+                fx(e, MobEffects.WEAKNESS, 6, 0);
                 fx(e, MobEffects.SLOWNESS, 6, 1);
             }
             fx(p, MobEffects.SPEED, 6, 3);
         });
 
-        ability("lucky_charm", "Jackpot: get a random loot item.", 60, (p, server) -> {
-            ItemStack[] loot = {
-                    new ItemStack(Items.DIAMOND, 1), new ItemStack(Items.EMERALD, 3),
-                    new ItemStack(Items.GOLDEN_APPLE, 1), new ItemStack(Items.GOLD_INGOT, 4),
-                    new ItemStack(Items.IRON_INGOT, 6), new ItemStack(Items.COOKED_BEEF, 8),
-                    new ItemStack(Items.EXPERIENCE_BOTTLE, 5) };
-            giveItem(p, loot[random.nextInt(loot.length)]);
-        });
+        ability("lucky_charm", "Jackpot: get a random loot item.", 60, (p, server) ->
+                giveItem(p, randomLoot()));
 
         ability("cheetah", "Burst: Speed VI for 5 seconds.", 30, (p, server) ->
                 fx(p, MobEffects.SPEED, 5, 5));
@@ -791,13 +915,17 @@ public class RandomPowersMod implements ModInitializer {
 
     /** Enderman: teleport forward until something solid is in the way (max 14 blocks). */
     private static void blink(ServerPlayer p) {
+        blink(p, 14);
+    }
+
+    private static void blink(ServerPlayer p, int maxBlocks) {
         ServerLevel level = (ServerLevel) p.level();
         Vec3 start = p.position();
         Vec3 look = p.getLookAngle();
         double bx = start.x;
         double by = start.y;
         double bz = start.z;
-        for (int i = 1; i <= 14; i++) {
+        for (int i = 1; i <= maxBlocks; i++) {
             double x = start.x + look.x * i;
             double y = start.y + look.y * i;
             double z = start.z + look.z * i;
@@ -864,6 +992,290 @@ public class RandomPowersMod implements ModInitializer {
         server.getPlayerList().broadcastSystemMessage(Component.literal(
                 "\u00a75\u00a7lA DRAGON HAS AWOKEN! \u00a7r\u00a7d" + player.getName().getString()
                         + " \u00a75is now the Dragon!"), false);
+    }
+
+    // ------------------------------------------------------------- ultimates
+
+    private void registerUltimates() {
+        ultimate("speedster", "Time Stop: everything within 12 blocks is frozen for 5 seconds while you get Speed VI and Haste V for 10 seconds.", 300, (p, server) -> {
+            for (LivingEntity e : nearby(p, 12.0)) fx(e, MobEffects.SLOWNESS, 5, 6);
+            fx(p, MobEffects.SPEED, 10, 5);
+            fx(p, MobEffects.HASTE, 10, 4);
+        });
+
+        ultimate("kangaroo", "Sky High: giant jump boost for 10 seconds and slow falling for 40 seconds.", 300, (p, server) -> {
+            fx(p, MobEffects.JUMP_BOOST, 10, 12);
+            fx(p, MobEffects.SLOW_FALLING, 40, 0);
+            fx(p, MobEffects.SPEED, 10, 2);
+        });
+
+        ultimate("tank", "Immovable: you take almost no damage for 10 seconds, plus huge absorption.", 300, (p, server) -> {
+            fx(p, MobEffects.RESISTANCE, 10, 4);
+            fx(p, MobEffects.ABSORPTION, 10, 4);
+            fx(p, MobEffects.SLOWNESS, 10, 0);
+        });
+
+        ultimate("cat_eyes", "Nine Lives: restore full health, then Resistance III, Speed IV and Jump Boost IV for 15 seconds.", 300, (p, server) -> {
+            p.setHealth(p.getMaxHealth());
+            fx(p, MobEffects.RESISTANCE, 15, 2);
+            fx(p, MobEffects.SPEED, 15, 3);
+            fx(p, MobEffects.JUMP_BOOST, 15, 3);
+        });
+
+        ultimate("aquaman", "Tsunami: everything within 12 blocks is Slowed and sick for 8 seconds, and you get Dolphin's Grace, Strength III, Regeneration III and Water Breathing for 20 seconds.", 300, (p, server) -> {
+            for (LivingEntity e : nearby(p, 12.0)) {
+                fx(e, MobEffects.SLOWNESS, 8, 2);
+                fx(e, MobEffects.NAUSEA, 8, 0);
+            }
+            fx(p, MobEffects.DOLPHINS_GRACE, 20, 2);
+            fx(p, MobEffects.STRENGTH, 20, 2);
+            fx(p, MobEffects.REGENERATION, 20, 2);
+            fx(p, MobEffects.WATER_BREATHING, 20, 0);
+        });
+
+        ultimate("fire_walker", "Inferno: sets everything within 12 blocks ablaze for 15 seconds, and you get Strength III and Speed II.", 300, (p, server) -> {
+            for (LivingEntity e : nearby(p, 12.0)) e.igniteForSeconds(15.0F);
+            fx(p, MobEffects.STRENGTH, 15, 2);
+            fx(p, MobEffects.SPEED, 15, 1);
+        });
+
+        ultimate("hulk", "HULK SMASH: everything within 10 blocks is Slowed and Weakened for 8 seconds, and you get Strength V, Resistance III, Regeneration II and Jump Boost IV for 15 seconds.", 300, (p, server) -> {
+            for (LivingEntity e : nearby(p, 10.0)) {
+                fx(e, MobEffects.SLOWNESS, 8, 2);
+                fx(e, MobEffects.WEAKNESS, 8, 0);
+            }
+            fx(p, MobEffects.STRENGTH, 15, 4);
+            fx(p, MobEffects.RESISTANCE, 15, 2);
+            fx(p, MobEffects.REGENERATION, 15, 1);
+            fx(p, MobEffects.JUMP_BOOST, 15, 3);
+        });
+
+        ultimate("wolverine", "Berserker Claws: Regeneration VI, Strength IV, Speed III and Resistance II for 15 seconds.", 300, (p, server) -> {
+            fx(p, MobEffects.REGENERATION, 15, 5);
+            fx(p, MobEffects.STRENGTH, 15, 3);
+            fx(p, MobEffects.SPEED, 15, 2);
+            fx(p, MobEffects.RESISTANCE, 15, 1);
+        });
+
+        ultimate("ghost", "Spectral Scream: everything within 15 blocks floats up, goes Blind and Nauseous, and you get Speed V for 10 seconds.", 300, (p, server) -> {
+            for (LivingEntity e : nearby(p, 15.0)) {
+                fx(e, MobEffects.LEVITATION, 3, 0);
+                fx(e, MobEffects.BLINDNESS, 6, 0);
+                fx(e, MobEffects.NAUSEA, 6, 0);
+            }
+            fx(p, MobEffects.SPEED, 10, 4);
+        });
+
+        ultimate("lucky_charm", "Mega Jackpot: five random loot items and Luck V for 60 seconds.", 300, (p, server) -> {
+            for (int i = 0; i < 5; i++) giveItem(p, randomLoot());
+            fx(p, MobEffects.LUCK, 60, 4);
+        });
+
+        ultimate("cheetah", "Hyper Sprint: Speed X for 8 seconds, plus Jump Boost III and slow falling.", 300, (p, server) -> {
+            fx(p, MobEffects.SPEED, 8, 9);
+            fx(p, MobEffects.JUMP_BOOST, 8, 2);
+            fx(p, MobEffects.SLOW_FALLING, 12, 0);
+        });
+
+        ultimate("rabbit", "Carrot Rocket: Jump Boost VIII, Speed V and Regeneration II for 10 seconds, and slow falling for 20 seconds.", 300, (p, server) -> {
+            fx(p, MobEffects.JUMP_BOOST, 10, 7);
+            fx(p, MobEffects.SPEED, 10, 4);
+            fx(p, MobEffects.REGENERATION, 10, 1);
+            fx(p, MobEffects.SLOW_FALLING, 20, 0);
+        });
+
+        ultimate("miner", "Motherlode: Haste X for 20 seconds, Night Vision, and a stash of iron, gold, diamonds and emeralds.", 300, (p, server) -> {
+            fx(p, MobEffects.HASTE, 20, 9);
+            fx(p, MobEffects.NIGHT_VISION, 20, 0);
+            giveItem(p, new ItemStack(Items.IRON_INGOT, 16));
+            giveItem(p, new ItemStack(Items.GOLD_INGOT, 8));
+            giveItem(p, new ItemStack(Items.DIAMOND, 2));
+            giveItem(p, new ItemStack(Items.EMERALD, 4));
+        });
+
+        ultimate("berserker", "BLOOD RAGE: Strength VI, Speed III and Resistance II for 12 seconds, and you heal 5 hearts.", 300, (p, server) -> {
+            p.heal(10.0F);
+            fx(p, MobEffects.STRENGTH, 12, 5);
+            fx(p, MobEffects.SPEED, 12, 2);
+            fx(p, MobEffects.RESISTANCE, 12, 1);
+        });
+
+        ultimate("turtle", "Fortress Shell: Resistance V, Absorption V and Regeneration III for 12 seconds, but you are very slow.", 300, (p, server) -> {
+            fx(p, MobEffects.RESISTANCE, 12, 4);
+            fx(p, MobEffects.ABSORPTION, 12, 4);
+            fx(p, MobEffects.REGENERATION, 12, 2);
+            fx(p, MobEffects.SLOWNESS, 12, 3);
+        });
+
+        ultimate("plant", "Overgrowth: you and every player within 10 blocks get Regeneration IV and Saturation for 15 seconds, and you are fully healed.", 300, (p, server) -> {
+            p.setHealth(p.getMaxHealth());
+            for (ServerPlayer other : playersNear(p, server, 10.0)) {
+                fx(other, MobEffects.REGENERATION, 15, 3);
+                fx(other, MobEffects.SATURATION, 15, 0);
+            }
+        });
+
+        ultimate("phoenix", "Solar Rebirth: fully heals every player within 15 blocks (you too) and burns every mob within 12 blocks.", 300, (p, server) -> {
+            for (ServerPlayer other : playersNear(p, server, 15.0)) {
+                other.setHealth(other.getMaxHealth());
+                if (other != p) {
+                    other.sendSystemMessage(Component.literal(
+                            "\u00a76" + p.getName().getString() + " \u00a7efully healed you with Solar Rebirth!"));
+                }
+            }
+            for (LivingEntity e : nearby(p, 12.0)) {
+                if (!(e instanceof ServerPlayer)) e.igniteForSeconds(12.0F);
+            }
+        });
+
+        ultimate("merchant", "Golden Deal: get 12 emeralds, 2 diamonds and 2 golden apples.", 300, (p, server) -> {
+            giveItem(p, new ItemStack(Items.EMERALD, 12));
+            giveItem(p, new ItemStack(Items.DIAMOND, 2));
+            giveItem(p, new ItemStack(Items.GOLDEN_APPLE, 2));
+        });
+
+        ultimate("monk", "Enlightenment: full health, then Regeneration III, Resistance III, Strength II and Speed II for 15 seconds.", 300, (p, server) -> {
+            p.setHealth(p.getMaxHealth());
+            fx(p, MobEffects.REGENERATION, 15, 2);
+            fx(p, MobEffects.RESISTANCE, 15, 2);
+            fx(p, MobEffects.STRENGTH, 15, 1);
+            fx(p, MobEffects.SPEED, 15, 1);
+        });
+
+        ultimate("vampire", "Blood Moon: everything within 12 blocks is Weakened and Slowed, you heal 4 hearts for each one (up to full), and get Strength III and Speed III for 15 seconds.", 300, (p, server) -> {
+            int count = 0;
+            for (LivingEntity e : nearby(p, 12.0)) {
+                fx(e, MobEffects.WEAKNESS, 8, 0);
+                fx(e, MobEffects.SLOWNESS, 8, 2);
+                count++;
+            }
+            p.heal(Math.min(40.0F, 8.0F * count));
+            fx(p, MobEffects.STRENGTH, 15, 2);
+            fx(p, MobEffects.SPEED, 15, 2);
+        });
+
+        ultimate("wizard", "Arcane Cataclysm: everything within 15 blocks is lifted, Slowed III and glows for 8 seconds, and you get Absorption IV, Regeneration III and Resistance II for 15 seconds.", 300, (p, server) -> {
+            for (LivingEntity e : nearby(p, 15.0)) {
+                fx(e, MobEffects.LEVITATION, 2, 0);
+                fx(e, MobEffects.SLOWNESS, 8, 2);
+                fx(e, MobEffects.GLOWING, 8, 0);
+            }
+            fx(p, MobEffects.ABSORPTION, 15, 3);
+            fx(p, MobEffects.REGENERATION, 15, 2);
+            fx(p, MobEffects.RESISTANCE, 15, 1);
+        });
+
+        ultimate("spider", "Spider Swarm: everything within 12 blocks is Slowed VI, Poisoned and Weakened for 8 seconds, and you get Speed III and Jump Boost III.", 300, (p, server) -> {
+            for (LivingEntity e : nearby(p, 12.0)) {
+                fx(e, MobEffects.SLOWNESS, 8, 5);
+                fx(e, MobEffects.POISON, 8, 1);
+                fx(e, MobEffects.WEAKNESS, 8, 0);
+            }
+            fx(p, MobEffects.SPEED, 12, 2);
+            fx(p, MobEffects.JUMP_BOOST, 12, 2);
+        });
+
+        ultimate("ninja", "Vanish: everything within 10 blocks goes Blind for 6 seconds, and you turn invisible with Speed VI and Jump Boost III for 15 seconds.", 300, (p, server) -> {
+            for (LivingEntity e : nearby(p, 10.0)) fx(e, MobEffects.BLINDNESS, 6, 0);
+            fx(p, MobEffects.INVISIBILITY, 15, 0);
+            fx(p, MobEffects.SPEED, 15, 5);
+            fx(p, MobEffects.JUMP_BOOST, 15, 2);
+        });
+
+        ultimate("angel", "Divine Intervention: every player within 20 blocks is fully healed and gets Absorption IV, Regeneration III and Resistance II for 20 seconds.", 300, (p, server) -> {
+            for (ServerPlayer other : playersNear(p, server, 20.0)) {
+                other.setHealth(other.getMaxHealth());
+                fx(other, MobEffects.ABSORPTION, 20, 3);
+                fx(other, MobEffects.REGENERATION, 20, 2);
+                fx(other, MobEffects.RESISTANCE, 20, 1);
+                if (other != p) {
+                    other.sendSystemMessage(Component.literal(
+                            "\u00a7f" + p.getName().getString() + " \u00a7echanneled Divine Intervention for you!"));
+                }
+            }
+        });
+
+        ultimate("enderman", "Void Walk: teleport up to 40 blocks forward, then get Speed III, Resistance II and Jump Boost for 10 seconds.", 300, (p, server) -> {
+            blink(p, 40);
+            fx(p, MobEffects.SPEED, 10, 2);
+            fx(p, MobEffects.RESISTANCE, 10, 1);
+            fx(p, MobEffects.JUMP_BOOST, 10, 1);
+        });
+
+        ultimate("zombie", "Zombie Apocalypse: everything within 12 blocks gets Hunger V, Nausea, Weakness and Slowness II for 10 seconds, and you get Strength III, Resistance III and Regeneration II for 15 seconds.", 300, (p, server) -> {
+            for (LivingEntity e : nearby(p, 12.0)) {
+                fx(e, MobEffects.HUNGER, 10, 4);
+                fx(e, MobEffects.NAUSEA, 10, 0);
+                fx(e, MobEffects.WEAKNESS, 10, 0);
+                fx(e, MobEffects.SLOWNESS, 10, 1);
+            }
+            fx(p, MobEffects.STRENGTH, 15, 2);
+            fx(p, MobEffects.RESISTANCE, 15, 2);
+            fx(p, MobEffects.REGENERATION, 15, 1);
+        });
+
+        ultimate("jester", "Chaos Magic: six random good effects for you for 30 seconds, and everything within 10 blocks gets two random bad ones.", 300, (p, server) -> {
+            List<Holder<MobEffect>> good = new ArrayList<>(goodEffects);
+            Collections.shuffle(good, random);
+            for (int i = 0; i < 6; i++) fx(p, good.get(i), 30, 2);
+            List<Holder<MobEffect>> bad = new ArrayList<>(List.of(
+                    MobEffects.SLOWNESS, MobEffects.WEAKNESS, MobEffects.HUNGER, MobEffects.NAUSEA,
+                    MobEffects.BLINDNESS, MobEffects.GLOWING, MobEffects.MINING_FATIGUE));
+            for (LivingEntity e : nearby(p, 10.0)) {
+                Collections.shuffle(bad, random);
+                fx(e, bad.get(0), 8, 0);
+                fx(e, bad.get(1), 8, 0);
+            }
+        });
+
+        ultimate("dragon", "Dragon's Wrath: sets everything within 15 blocks ablaze for 15 seconds and Weakens and Slows it, and you get Strength V, Resistance III, Regeneration III and Speed III for 20 seconds.", 600, (p, server) -> {
+            for (LivingEntity e : nearby(p, 15.0)) {
+                e.igniteForSeconds(15.0F);
+                fx(e, MobEffects.WEAKNESS, 10, 0);
+                fx(e, MobEffects.SLOWNESS, 10, 1);
+            }
+            fx(p, MobEffects.STRENGTH, 20, 4);
+            fx(p, MobEffects.RESISTANCE, 20, 2);
+            fx(p, MobEffects.REGENERATION, 20, 2);
+            fx(p, MobEffects.SPEED, 20, 2);
+        });
+    }
+
+    // ---------------------------------------------------------- passive texts
+
+    private void passive(String powerId, String text) {
+        passives.put(powerId, text);
+    }
+
+    private void registerPassiveTexts() {
+        passive("speedster", "Slipstream: sprinting gives you Speed V and Haste III.");
+        passive("kangaroo", "Power Legs: while sprinting your jumps are even higher (Jump Boost VI).");
+        passive("tank", "Armor Up: below half health you get Resistance II.");
+        passive("cat_eyes", "Claws: your hits slow your prey for 3 seconds.");
+        passive("aquaman", "Water Born: in water you get Strength II and Regeneration II.");
+        passive("fire_walker", "Everything you hit catches fire.");
+        passive("hulk", "Rage: whenever you take damage you get Strength III for 6 seconds.");
+        passive("wolverine", "Healing Factor: every kill heals you 3 hearts.");
+        passive("ghost", "Spectral: you can fly (the only power that can).");
+        passive("lucky_charm", "Lucky Streak: 15% of your kills give you bonus loot.");
+        passive("cheetah", "Top Speed: sprinting gives you Speed VI.");
+        passive("rabbit", "Skittish: when you take damage you get Speed III for 5 seconds.");
+        passive("miner", "Deep Delver: below Y=50 you dig at Haste V.");
+        passive("berserker", "Last Stand: at 3 hearts or less you get Strength III and Speed II. Kills pump you up too.");
+        passive("turtle", "Shell: when you take damage you get Resistance II for 3 seconds.");
+        passive("plant", "Photosynthesis: you regenerate while it rains.");
+        passive("phoenix", "Rise from the Ashes: a deadly hit revives you in flames (once every 5 minutes).");
+        passive("merchant", "Bounty: 25% of your kills drop an emerald into your inventory.");
+        passive("monk", "Meditate: sneaking gives you Regeneration II and Resistance.");
+        passive("vampire", "Blood Feast: every kill heals you 4 hearts.");
+        passive("wizard", "Hex: your hits mark targets with a glowing outline for 6 seconds.");
+        passive("spider", "Venom: your hits poison targets for 4 seconds.");
+        passive("ninja", "Shadow Step: hitting something gives you Speed II for 3 seconds.");
+        passive("angel", "Halo: players within 6 blocks slowly regenerate.");
+        passive("enderman", "Evasive: 20% chance to blink away when you take damage.");
+        passive("zombie", "Infection: your hits give targets Hunger II for 6 seconds.");
+        passive("jester", "Chaos: every so often you randomly get a good effect for 8 seconds.");
+        passive("dragon", "Dragon Fire: everything you hit burns, and in the End you get Regeneration II and Speed II.");
     }
 
     // ---------------------------------------------------------------- bodies
@@ -978,7 +1390,7 @@ public class RandomPowersMod implements ModInitializer {
                 "Paws can't hold a pickaxe well.", List.of(MobEffects.MINING_FATIGUE), 0);
 
         add("Aquaman", "Breathe underwater and swim like a dolphin. In water you get stronger and heal.", List.of(MobEffects.WATER_BREATHING, MobEffects.DOLPHINS_GRACE), 0,
-                "Dry land makes you weak.", List.of(MobEffects.WEAKNESS), 1);
+                "Dry land makes you weak.", List.of(MobEffects.WEAKNESS), 0);
 
         add("Fire Walker", "Fire and lava can't hurt you, and everything you hit catches fire.", List.of(MobEffects.FIRE_RESISTANCE), 0,
                 "Being this hot burns calories.", List.of(MobEffects.HUNGER), 0);
@@ -987,7 +1399,7 @@ public class RandomPowersMod implements ModInitializer {
                 "HULK HUNGRY. HULK ALWAYS HUNGRY.", List.of(MobEffects.HUNGER), 2);
 
         add("Wolverine", "You heal constantly, and every kill heals you more.", List.of(MobEffects.REGENERATION), 1,
-                "Healing takes all your strength.", List.of(MobEffects.WEAKNESS), 1);
+                "Healing takes all your strength.", List.of(MobEffects.WEAKNESS), 0);
 
         add("Ghost", "Nobody can see you, and you can FLY (only Ghost can).", List.of(MobEffects.INVISIBILITY), 0,
                 "Too spooky for armor: Ghosts can't wear any.", List.of(), 0);
@@ -1012,7 +1424,7 @@ public class RandomPowersMod implements ModInitializer {
                 "Very, very slow.", List.of(MobEffects.SLOWNESS), 2);
 
         add("Plant", "Never hungry, slowly heal, and rain makes you regenerate.", List.of(MobEffects.SATURATION, MobEffects.REGENERATION), 0,
-                "Frail and floppy.", List.of(MobEffects.WEAKNESS), 1);
+                "Frail and floppy.", List.of(MobEffects.WEAKNESS), 0);
 
         add("Phoenix", "Fireproof, you heal, and you rise from the ashes: a deadly hit revives you in flames (once every 5 minutes).", List.of(MobEffects.FIRE_RESISTANCE, MobEffects.REGENERATION), 0,
                 "Wings are bad at digging.", List.of(MobEffects.MINING_FATIGUE), 0);
@@ -1030,7 +1442,7 @@ public class RandomPowersMod implements ModInitializer {
                 "You thirst for blood: you're constantly hungry.", List.of(MobEffects.HUNGER), 2);
 
         add("Wizard", "Lucky and sharp-eyed.", List.of(MobEffects.LUCK, MobEffects.NIGHT_VISION), 1,
-                "Frail old bones.", List.of(MobEffects.WEAKNESS), 1);
+                "Frail old bones.", List.of(MobEffects.WEAKNESS), 0);
 
         add("Spider", "Quick and sneaky, and you hop up ledges.",
                 List.of(MobEffects.SPEED, MobEffects.JUMP_BOOST, MobEffects.NIGHT_VISION), 0,
@@ -1040,7 +1452,7 @@ public class RandomPowersMod implements ModInitializer {
                 "Always on the move: you burn food fast.", List.of(MobEffects.HUNGER), 1);
 
         add("Angel", "Float down softly and slowly regenerate.", List.of(MobEffects.SLOW_FALLING, MobEffects.REGENERATION), 0,
-                "Too gentle to fight: weak punches.", List.of(MobEffects.WEAKNESS), 1);
+                "Too gentle to fight: weak punches.", List.of(MobEffects.WEAKNESS), 0);
 
         add("Enderman", "Fast, tall and you can blink forward.", List.of(MobEffects.SPEED, MobEffects.JUMP_BOOST), 0,
                 "Long skinny arms: your punches are weak.", List.of(MobEffects.WEAKNESS), 0);
