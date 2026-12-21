@@ -458,6 +458,8 @@ public class RandomPowersMod implements ModInitializer {
         // Runs the multi-tick particle animations (shockwaves, spirals, beams, wings...).
         ServerTickEvents.END_SERVER_TICK.register(server -> runAnimations());
 
+        ServerTickEvents.END_SERVER_TICK.register(this::tickDomains);
+
         registerCommands();
     }
 
@@ -481,6 +483,8 @@ public class RandomPowersMod implements ModInitializer {
                     .then(Commands.literal("tether").executes(ctx -> useTether(ctx))));
             // /ultimate  (anyone): your power's big move, with a long cooldown
             dispatcher.register(Commands.literal("ultimate").executes(ctx -> useUltimate(ctx)));
+            // /domain  (Gojo and Sukuna): Domain Expansion
+            dispatcher.register(Commands.literal("domain").executes(ctx -> useDomain(ctx)));
             dispatcher.register(Commands.literal("power")
                         // /power  (anyone)
                         .executes(ctx -> showOwn(ctx))
@@ -530,6 +534,7 @@ public class RandomPowersMod implements ModInitializer {
 
     private int useAbility(CommandContext<CommandSourceStack> ctx) throws CommandSyntaxException {
         ServerPlayer p = ctx.getSource().getPlayerOrException();
+        if (burnedOut(p)) return 0;
         Power power = powers.get(powerIdOf(p));
         Ability ability = power == null ? null : abilities.get(power.id());
         if (ability == null) {
@@ -551,6 +556,7 @@ public class RandomPowersMod implements ModInitializer {
 
     private int useUltimate(CommandContext<CommandSourceStack> ctx) throws CommandSyntaxException {
         ServerPlayer p = ctx.getSource().getPlayerOrException();
+        if (burnedOut(p)) return 0;
         Power power = powers.get(powerIdOf(p));
         Ultimate ult = power == null ? null : ultimates.get(power.id());
         if (ult == null) {
@@ -1374,6 +1380,12 @@ public class RandomPowersMod implements ModInitializer {
             player.sendSystemMessage(Component.literal("\u00a7e! /ability (" + ability.cooldownSeconds()
                     + "s cooldown): " + ability.text()));
         }
+        if (power.id().equals("gojo")) {
+            player.sendSystemMessage(Component.literal("\u00a75!! /domain (10 min cooldown): Unlimited Void: "
+                    + "for 10 seconds, everything within 16 blocks of where you cast it is frozen and trapped."));
+        } else if (power.id().equals("sukuna")) {
+            player.sendSystemMessage(Component.literal("\u00a75!! /domain does the same as /ultimate."));
+        }
         Ultimate ultimate = ultimates.get(power.id());
         if (ultimate != null) {
             player.sendSystemMessage(Component.literal("\u00a7c!! /ultimate (" + ultimate.cooldownSeconds() / 60
@@ -1397,6 +1409,9 @@ public class RandomPowersMod implements ModInitializer {
         if (old.id().equals("ghost")) revokeFlight(player);
         if (old.id().equals("timelord")) history.remove(player.getUUID());
         redNextUse.remove(player.getUUID());
+        domains.remove(player.getUUID());
+        domainNextUse.remove(player.getUUID());
+        burnoutUntil.remove(player.getUUID());
         if (old.id().equals("yandere")) {
             darlings.remove(player.getUUID());
             tetherNextUse.remove(player.getUUID());
@@ -2380,6 +2395,389 @@ public class RandomPowersMod implements ModInitializer {
         fireRed(p);
     }
 
+    // ------------------------------------------------------- domain expansion
+
+    private static final double VOID_RADIUS = 16.0;     // Gojo: a closed barrier
+    private static final double SHRINE_RADIUS = 24.0;   // Sukuna: open, no barrier
+    private static final double CLASH_DISTANCE = 24.0;
+    private static final int WINDUP_TICKS = 40;         // 2 seconds of hand signs
+    private static final int DOMAIN_TICKS = 200;        // 10 seconds
+    private static final int CLASH_TICKS = 100;         // 5 seconds
+    private static final int SIMPLE_DOMAIN_SECONDS = 4;
+    private static final long BURNOUT_MILLIS = 15_000L;
+    private static final float SHRINE_DAMAGE = 3.0F;    // per second
+
+    private static final class Domain {
+        final String powerId;
+        final ServerLevel level;
+        final Vec3 center;
+        int windup = WINDUP_TICKS;
+        int ticksLeft = DOMAIN_TICKS;
+        int clashLeft = 0;
+        int age = 0;
+        UUID rival; // set while two domains are clashing
+        /** Unlimited Void: where each victim is frozen. */
+        final Map<UUID, Vec3> held = new HashMap<>();
+        /** Simple Domain: seconds each player has used, and who is protected right now. */
+        final Map<UUID, Integer> simpleUsed = new HashMap<>();
+        final Set<UUID> guarding = new HashSet<>();
+
+        Domain(String powerId, ServerLevel level, Vec3 center) {
+            this.powerId = powerId;
+            this.level = level;
+            this.center = center;
+        }
+
+        boolean isVoid() {
+            return powerId.equals("gojo");
+        }
+
+        double radius() {
+            return isVoid() ? VOID_RADIUS : SHRINE_RADIUS;
+        }
+
+        String title() {
+            return isVoid() ? "Unlimited Void" : "Malevolent Shrine";
+        }
+    }
+
+    private final Map<UUID, Domain> domains = new HashMap<>();
+    private final Map<UUID, Long> domainNextUse = new HashMap<>();
+    /** After a domain ends, the caster's technique is burned out for a while. */
+    private final Map<UUID, Long> burnoutUntil = new HashMap<>();
+
+    private boolean burnedOut(ServerPlayer p) {
+        long left = burnoutUntil.getOrDefault(p.getUUID(), 0L) - System.currentTimeMillis();
+        if (left <= 0) return false;
+        p.sendSystemMessage(Component.literal(
+                "\u00a7cYour technique is burned out for " + (left + 999) / 1000 + " more seconds."));
+        denyFx(p);
+        return true;
+    }
+
+    private int useDomain(CommandContext<CommandSourceStack> ctx) throws CommandSyntaxException {
+        ServerPlayer p = ctx.getSource().getPlayerOrException();
+        String id = powerIdOf(p);
+        if (id.equals("sukuna")) return useUltimate(ctx);
+        if (!id.equals("gojo")) {
+            ctx.getSource().sendFailure(Component.literal("Your power has no domain."));
+            return 0;
+        }
+        long now = System.currentTimeMillis();
+        long ready = domainNextUse.getOrDefault(p.getUUID(), 0L);
+        if (now < ready) {
+            long left = (ready - now + 999) / 1000;
+            ctx.getSource().sendFailure(Component.literal(
+                    "Domain ready in " + (left / 60) + "m " + (left % 60) + "s."));
+            denyFx(p);
+            return 0;
+        }
+        domainNextUse.put(p.getUUID(), now + cooldownMillis(p, 600));
+        MinecraftServer server = ctx.getSource().getServer();
+        withFx("gojo", true, this::openDomain).run(p, server);
+        return 1;
+    }
+
+    private void openDomain(ServerPlayer p, MinecraftServer server) {
+        Domain d = new Domain(powerIdOf(p), (ServerLevel) p.level(), p.position());
+        domains.put(p.getUUID(), d);
+        for (ServerPlayer other : server.getPlayerList().getPlayers()) {
+            if (other.level() != d.level || other.distanceToSqr(p) > 48.0 * 48.0) continue;
+            domainTitle(other, "\u00a75\u00a7lDOMAIN EXPANSION", "\u00a7d" + d.title());
+            if (other != p) other.sendSystemMessage(Component.literal(
+                    "\u00a7bSneak to use Simple Domain and block the sure-hit!"));
+        }
+        sound(d.level, d.center.x, d.center.y, d.center.z, SoundEvents.BEACON_ACTIVATE, 2.0F, 0.5F);
+    }
+
+    private static void domainTitle(ServerPlayer p, String title, String subtitle) {
+        p.connection.send(new ClientboundSetTitlesAnimationPacket(5, 30, 10));
+        p.connection.send(new ClientboundSetSubtitleTextPacket(Component.literal(subtitle)));
+        p.connection.send(new ClientboundSetTitleTextPacket(Component.literal(title)));
+    }
+
+    /** The wind-up is over: the barrier forms, and a clash starts if another domain is close. */
+    private void expandDomain(UUID ownerId, ServerPlayer owner, Domain mine, MinecraftServer server) {
+        broadcast(server, "\u00a75\u00a7lDOMAIN EXPANSION! \u00a7r\u00a7e" + owner.getName().getString()
+                + "\u00a77: \u00a7d" + mine.title());
+        expandFx(mine);
+        if (!mine.isVoid()) {
+            blastBlocks(mine.level, mine.center, 12.0, 4.0F, false, BlockPos.containing(mine.center).getY());
+        }
+        for (Map.Entry<UUID, Domain> other : domains.entrySet()) {
+            Domain theirs = other.getValue();
+            if (other.getKey().equals(ownerId) || theirs.windup > 0 || theirs.rival != null) continue;
+            if (theirs.level != mine.level
+                    || theirs.center.distanceToSqr(mine.center) > CLASH_DISTANCE * CLASH_DISTANCE) continue;
+            mine.rival = other.getKey();
+            theirs.rival = ownerId;
+            mine.clashLeft = CLASH_TICKS;
+            theirs.clashLeft = CLASH_TICKS;
+            mine.held.clear();
+            theirs.held.clear();
+            broadcast(server, "\u00a7c\u00a7lDOMAIN CLASH! \u00a7r\u00a7d" + mine.title()
+                    + " \u00a77vs \u00a7d" + theirs.title());
+            sound(mine.level, mine.center.x, mine.center.y, mine.center.z, SoundEvents.WARDEN_SONIC_BOOM, 2.0F, 0.6F);
+            break;
+        }
+    }
+
+    private static void broadcast(MinecraftServer server, String text) {
+        server.getPlayerList().broadcastSystemMessage(Component.literal(text), false);
+    }
+
+    /** A domain collapses if its owner leaves, dies, changes dimension or changes power. */
+    private boolean domainHolds(ServerPlayer owner, Domain d) {
+        return owner != null && owner.isAlive() && owner.level() == d.level && powerIdOf(owner).equals(d.powerId);
+    }
+
+    /** Removes a domain: shatter animation, Void's lingering stun and the caster's burnout. */
+    private void endDomain(UUID ownerId, Domain d) {
+        domains.remove(ownerId);
+        if (d.windup > 0) return;
+        shatterFx(d);
+        burnoutUntil.put(ownerId, System.currentTimeMillis() + BURNOUT_MILLIS);
+        for (LivingEntity e : livingNear(d.level, d.center, d.radius())) {
+            if (!d.held.containsKey(e.getUUID())) continue;
+            fx(e, MobEffects.SLOWNESS, 5, 3);
+            fx(e, MobEffects.NAUSEA, 8, 0);
+        }
+    }
+
+    private void tickDomains(MinecraftServer server) {
+        if (domains.isEmpty()) return;
+        for (UUID id : new ArrayList<>(domains.keySet())) {
+            Domain d = domains.get(id);
+            if (d == null) continue; // already removed by a clash this tick
+            d.age++;
+            ServerPlayer owner = server.getPlayerList().getPlayer(id);
+            if (!domainHolds(owner, d)) {
+                endDomain(id, d);
+                Domain rival = d.rival == null ? null : domains.get(d.rival);
+                if (rival != null) {
+                    rival.rival = null;
+                    rival.ticksLeft = DOMAIN_TICKS;
+                    broadcast(server, "\u00a7d" + rival.title() + " \u00a77wins the clash!");
+                }
+                continue;
+            }
+            if (d.windup > 0) {
+                chargeFx(owner, d);
+                if (--d.windup == 0) expandDomain(id, owner, d, server);
+                continue;
+            }
+            drawDomain(d);
+            if (d.rival != null) {
+                clashFx(d, domains.get(d.rival));
+                if (--d.clashLeft <= 0) resolveClash(server, id, d.rival);
+                continue;
+            }
+            if (d.ticksLeft % 20 == 0) domainPulse(owner, d);
+            if (d.isVoid() && d.ticksLeft % 4 == 0) holdVictims(d);
+            if (--d.ticksLeft <= 0) endDomain(id, d);
+        }
+    }
+
+    /** Once a second: the sure-hit lands on everyone inside who isn't guarding. */
+    private void domainPulse(ServerPlayer owner, Domain d) {
+        d.guarding.clear();
+        for (LivingEntity e : livingNear(d.level, d.center, d.radius())) {
+            if (e == owner || e.isSpectator()) continue;
+            if (useSimpleDomain(d, e)) continue;
+            Vec3 m = mid(e);
+            if (d.isVoid()) {
+                // Infinite information: the mind stops.
+                d.held.putIfAbsent(e.getUUID(), e.position());
+                fx(e, MobEffects.SLOWNESS, 3, 6);
+                fx(e, MobEffects.WEAKNESS, 3, 4);
+                fx(e, MobEffects.MINING_FATIGUE, 3, 3);
+                fx(e, MobEffects.DARKNESS, 3, 0);
+                burst(d.level, ParticleTypes.ENCHANT, m.x, m.y + 1.0, m.z, 20, 0.3, 0.8);
+            } else {
+                // Real damage credited to Sukuna: hurts undead too, and kills give XP.
+                e.hurtServer(d.level, d.level.damageSources().indirectMagic(owner, owner), SHRINE_DAMAGE);
+                burst(d.level, ParticleTypes.SWEEP_ATTACK, m.x, m.y, m.z, 3, 0.4, 0.0);
+                burst(d.level, ParticleTypes.DAMAGE_INDICATOR, m.x, m.y, m.z, 4, 0.3, 0.1);
+                sound(d.level, m.x, m.y, m.z, SoundEvents.PLAYER_ATTACK_SWEEP, 0.7F, 0.8F);
+            }
+        }
+        if (!d.isVoid()) {
+            fx(owner, MobEffects.STRENGTH, 3, 2);
+            fx(owner, MobEffects.SPEED, 3, 2);
+            fx(owner, MobEffects.RESISTANCE, 3, 1);
+        }
+    }
+
+    /** Simple Domain: a sneaking player blocks the sure-hit for a few seconds per domain. */
+    private boolean useSimpleDomain(Domain d, LivingEntity e) {
+        if (!(e instanceof ServerPlayer sp) || !sp.isShiftKeyDown()) return false;
+        int used = d.simpleUsed.getOrDefault(sp.getUUID(), 0);
+        if (used >= SIMPLE_DOMAIN_SECONDS) return false;
+        d.simpleUsed.put(sp.getUUID(), used + 1);
+        d.guarding.add(sp.getUUID());
+        d.held.remove(sp.getUUID());
+        ring(d.level, ParticleTypes.END_ROD, sp.getX(), sp.getY() + 0.1, sp.getZ(), 1.5, 30);
+        ring(d.level, ParticleTypes.ELECTRIC_SPARK, sp.getX(), sp.getY() + 1.0, sp.getZ(), 1.2, 20);
+        sp.sendSystemMessage(Component.literal("\u00a7bSimple Domain! \u00a77"
+                + (SIMPLE_DOMAIN_SECONDS - used - 1) + " seconds left."));
+        return true;
+    }
+
+    /** Unlimited Void keeps its victims frozen where they stood. */
+    private void holdVictims(Domain d) {
+        for (LivingEntity e : livingNear(d.level, d.center, d.radius() + 16.0)) {
+            Vec3 spot = d.held.get(e.getUUID());
+            if (spot == null || !e.isAlive() || d.guarding.contains(e.getUUID())) continue;
+            if (e.position().distanceToSqr(spot) < 0.25) continue;
+            e.teleportTo(d.level, spot.x, spot.y, spot.z, Set.of(), e.getYRot(), e.getXRot(), true);
+        }
+    }
+
+    // ---- domain animations
+
+    /** Hand signs: energy spirals into the caster and a seal forms underfoot. */
+    private void chargeFx(ServerPlayer owner, Domain d) {
+        ParticleOptions type = d.isVoid() ? ParticleTypes.SOUL_FIRE_FLAME : ParticleTypes.FLAME;
+        double f = d.windup / (double) WINDUP_TICKS;
+        for (int arm = 0; arm < 6; arm++) {
+            double a = d.age * 0.4 + arm * TAU / 6.0;
+            double r = 0.5 + 5.0 * f;
+            dot(d.level, type, owner.getX() + Math.cos(a) * r, owner.getY() + 1.0 + Math.sin(a * 2.0) * f,
+                    owner.getZ() + Math.sin(a) * r);
+        }
+        ring(d.level, type, owner.getX(), owner.getY() + 0.1, owner.getZ(), 2.0 * (1.0 - f), 24);
+        if (d.age % 10 == 0) {
+            sound(d.level, owner.getX(), owner.getY(), owner.getZ(), SoundEvents.WARDEN_HEARTBEAT, 2.0F, 1.0F);
+        }
+    }
+
+    /** A wall of particles races outward from the center. */
+    private void expandFx(Domain d) {
+        ParticleOptions type = d.isVoid() ? ParticleTypes.END_ROD : ParticleTypes.CRIMSON_SPORE;
+        Vec3 c = d.center;
+        sound(d.level, c.x, c.y, c.z, SoundEvents.END_PORTAL_SPAWN, 1.5F, 0.6F);
+        sound(d.level, c.x, c.y, c.z, SoundEvents.LIGHTNING_BOLT_THUNDER, 2.0F, 0.5F);
+        burst(d.level, ParticleTypes.EXPLOSION, c.x, c.y + 1.0, c.z, 8, 2.0, 0.0);
+        animate(12, tick -> drawDome(d.level, type, c, d.radius() * (tick + 1) / 12.0));
+    }
+
+    private void drawDome(ServerLevel level, ParticleOptions type, Vec3 c, double radius) {
+        for (int i = 0; i < 6; i++) {
+            double angle = i * Math.PI / 12.0;
+            ring(level, type, c.x, c.y + 0.2 + Math.sin(angle) * radius, c.z,
+                    Math.cos(angle) * radius, 48 - i * 6);
+        }
+    }
+
+    private void drawDomain(Domain d) {
+        if (d.age % 4 != 0) return;
+        if (d.isVoid()) drawVoid(d);
+        else drawShrine(d);
+    }
+
+    /** Unlimited Void: a sealed dome full of stars and a spinning galaxy overhead. */
+    private void drawVoid(Domain d) {
+        Vec3 c = d.center;
+        drawDome(d.level, ParticleTypes.END_ROD, c, d.radius());
+        for (int i = 0; i < 60; i++) {
+            double a = random.nextDouble() * TAU;
+            double r = random.nextDouble() * d.radius() * 0.9;
+            dot(d.level, i % 3 == 0 ? ParticleTypes.PORTAL : ParticleTypes.END_ROD,
+                    c.x + Math.cos(a) * r, c.y + random.nextDouble() * 9.0, c.z + Math.sin(a) * r);
+        }
+        for (int arm = 0; arm < 3; arm++) {
+            for (int i = 1; i <= 14; i++) {
+                double a = d.age * 0.05 + arm * TAU / 3.0 + i * 0.3;
+                dot(d.level, ParticleTypes.SOUL_FIRE_FLAME, c.x + Math.cos(a) * i * 0.6, c.y + 8.0,
+                        c.z + Math.sin(a) * i * 0.6);
+            }
+        }
+    }
+
+    /** Malevolent Shrine: the shrine itself, a red boundary on the ground and slashes everywhere. */
+    private void drawShrine(Domain d) {
+        Vec3 c = d.center;
+        ring(d.level, ParticleTypes.FLAME, c.x, c.y + 0.2, c.z, d.radius(), 90);
+        // Four pillars.
+        for (int x = -3; x <= 3; x += 6) {
+            for (int z = -2; z <= 2; z += 4) {
+                line(d.level, ParticleTypes.SMOKE, c.add(x, 0.0, z), c.add(x, 5.0, z), 0.5);
+            }
+        }
+        // A two-tier roof.
+        for (int tier = 0; tier < 2; tier++) {
+            double y = 5.0 + tier * 2.0;
+            double w = 5.0 - tier * 1.5;
+            line(d.level, ParticleTypes.FLAME, c.add(-w, y, 0.0), c.add(0.0, y + 1.5, 0.0), 0.4);
+            line(d.level, ParticleTypes.FLAME, c.add(0.0, y + 1.5, 0.0), c.add(w, y, 0.0), 0.4);
+            line(d.level, ParticleTypes.CRIMSON_SPORE, c.add(-w, y, 0.0), c.add(w, y, 0.0), 0.4);
+        }
+        for (int i = 0; i < 8; i++) {
+            double a = random.nextDouble() * TAU;
+            double r = random.nextDouble() * d.radius();
+            Vec3 at = c.add(Math.cos(a) * r, 0.5 + random.nextDouble() * 3.0, Math.sin(a) * r);
+            Vec3 cut = new Vec3(random.nextDouble() - 0.5, random.nextDouble() - 0.5, random.nextDouble() - 0.5)
+                    .scale(3.0);
+            line(d.level, ParticleTypes.CRIT, at.subtract(cut), at.add(cut), 0.3);
+        }
+    }
+
+    /** Two domains grinding against each other. */
+    private void clashFx(Domain mine, Domain theirs) {
+        if (theirs == null || mine.age % 3 != 0) return;
+        Vec3 a = mine.center.add(0.0, 4.0, 0.0);
+        Vec3 b = theirs.center.add(0.0, 4.0, 0.0);
+        Vec3 mid = a.add(b).scale(0.5);
+        line(mine.level, mine.isVoid() ? ParticleTypes.SOUL_FIRE_FLAME : ParticleTypes.FLAME, a, mid, 0.5);
+        burst(mine.level, ParticleTypes.ELECTRIC_SPARK, mid.x, mid.y, mid.z, 25, 1.5, 0.5);
+        if (mine.age % 15 == 0) {
+            burst(mine.level, ParticleTypes.EXPLOSION, mid.x, mid.y, mid.z, 4, 2.0, 0.0);
+            sound(mine.level, mid.x, mid.y, mid.z, SoundEvents.LIGHTNING_BOLT_IMPACT, 1.5F, 0.5F);
+        }
+    }
+
+    /** The barrier breaks like glass. */
+    private void shatterFx(Domain d) {
+        Vec3 c = d.center;
+        sound(d.level, c.x, c.y, c.z, SoundEvents.GLASS_BREAK, 2.0F, 0.5F);
+        animate(15, tick -> {
+            for (int i = 0; i < 50; i++) {
+                double a = random.nextDouble() * TAU;
+                double up = random.nextDouble() * Math.PI / 2.0;
+                double r = d.radius() * Math.cos(up);
+                dot(d.level, ParticleTypes.ENCHANTED_HIT, c.x + Math.cos(a) * r,
+                        c.y + Math.sin(up) * d.radius() * (1.0 - tick / 15.0), c.z + Math.sin(a) * r);
+            }
+        });
+    }
+
+    /** Higher power level wins. A tie goes to whoever has more of their health left. */
+    private void resolveClash(MinecraftServer server, UUID aId, UUID bId) {
+        Domain a = domains.get(aId);
+        Domain b = domains.get(bId);
+        ServerPlayer pa = server.getPlayerList().getPlayer(aId);
+        ServerPlayer pb = server.getPlayerList().getPlayer(bId);
+        if (a == null || b == null || !domainHolds(pa, a) || !domainHolds(pb, b)) {
+            if (a != null) a.rival = null;
+            if (b != null) b.rival = null;
+            return;
+        }
+        int score = Integer.compare(states.get(aId).level, states.get(bId).level);
+        if (score == 0) score = Float.compare(pa.getHealth() / pa.getMaxHealth(), pb.getHealth() / pb.getMaxHealth());
+        if (score == 0) score = random.nextBoolean() ? 1 : -1;
+
+        ServerPlayer winner = score > 0 ? pa : pb;
+        ServerPlayer loser = score > 0 ? pb : pa;
+        Domain won = score > 0 ? a : b;
+        endDomain(loser.getUUID(), score > 0 ? b : a);
+        won.rival = null;
+        won.ticksLeft = DOMAIN_TICKS;
+        fx(loser, MobEffects.WEAKNESS, 10, 1);
+        fx(loser, MobEffects.SLOWNESS, 10, 1);
+        broadcast(server, "\u00a7e" + winner.getName().getString() + "\u00a77's \u00a7d" + won.title()
+                + " \u00a77shattered \u00a7e" + loser.getName().getString() + "\u00a77's domain!");
+    }
+
     // ------------------------------------------------------------ power levels
 
     private static int levelForXp(int xp) {
@@ -2588,6 +2986,7 @@ public class RandomPowersMod implements ModInitializer {
 
     private int useRed(CommandContext<CommandSourceStack> ctx) throws CommandSyntaxException {
         ServerPlayer p = ctx.getSource().getPlayerOrException();
+        if (burnedOut(p)) return 0;
         if (!powerIdOf(p).equals("gojo")) {
             ctx.getSource().sendFailure(Component.literal("Only Gojo can use Red."));
             return 0;
@@ -2978,21 +3377,8 @@ public class RandomPowersMod implements ModInitializer {
             fx(p, MobEffects.SPEED, 6, 2);
             fx(p, MobEffects.STRENGTH, 6, 2);
         });
-        ultimate("sukuna", "Malevolent Shrine: your domain opens. Everything within 20 blocks is shredded: Instant Damage II, Wither III for 6 seconds, Slowness IV, Weakness III and Mining Fatigue III for 8 seconds. You get Strength V, Speed IV, Resistance III and Regeneration III for 15 seconds. The shrine also shatters soft blocks within 12 blocks (the floor stays).", 600, (p, server) -> {
-            blastBlocks((ServerLevel) p.level(), p.position(), 12.0, 4.0F, false, p.blockPosition().getY());
-            shrineFx(p);
-            for (LivingEntity e : nearby(p, 20.0)) {
-                if (e.distanceToSqr(p) > 20.0 * 20.0) continue;
-                e.addEffect(new MobEffectInstance(MobEffects.INSTANT_DAMAGE, 1, 1));
-                fx(e, MobEffects.WITHER, 6, 2);
-                fx(e, MobEffects.SLOWNESS, 8, 3);
-                fx(e, MobEffects.WEAKNESS, 8, 2);
-                fx(e, MobEffects.MINING_FATIGUE, 8, 2);
-            }
-            fx(p, MobEffects.STRENGTH, 15, 4);
-            fx(p, MobEffects.SPEED, 15, 3);
-            fx(p, MobEffects.RESISTANCE, 15, 2);
-            fx(p, MobEffects.REGENERATION, 15, 2);
+        ultimate("sukuna", "Malevolent Shrine: your domain opens for 10 seconds. Everything within 24 blocks of where you cast it is slashed every second, and you get Strength III, Speed III and Resistance II. It shatters soft blocks within 12 blocks (the floor stays). If it meets another domain, they CLASH.", 600, (p, server) -> {
+            openDomain(p, server);
         });
     }
 
