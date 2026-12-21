@@ -657,6 +657,11 @@ public class RandomPowersMod implements ModInitializer {
         level.playSound(null, x, y, z, sound, SoundSource.PLAYERS, volume, pitch);
     }
 
+    /** UI cue (ready, level up, deny...). Played at the player's position. */
+    private static void cue(ServerPlayer p, SoundEvent sound, float volume, float pitch) {
+        sound((ServerLevel) p.level(), p.getX(), p.getY(), p.getZ(), sound, volume, pitch);
+    }
+
     private static void burst(ServerLevel level, ParticleOptions type, double x, double y, double z,
                               int count, double spread, double speed) {
         level.sendParticles(type, x, y, z, count, spread, spread, spread, speed);
@@ -728,7 +733,7 @@ public class RandomPowersMod implements ModInitializer {
     private void castFx(ServerPlayer p, String id, boolean ult) {
         Theme t = themeOf(id);
         ServerLevel level = (ServerLevel) p.level();
-        p.swing(InteractionHand.MAIN_HAND, true);
+        p.swing(InteractionHand.MAIN_HAND);
         double x = p.getX();
         double y = p.getY();
         double z = p.getZ();
@@ -782,7 +787,7 @@ public class RandomPowersMod implements ModInitializer {
             case "angel" -> wings(p, ParticleTypes.END_ROD, ult ? 40 : 16);
             case "phoenix" -> wings(p, ParticleTypes.FLAME, ult ? 40 : 16);
             case "dragon" -> {
-                if (ult) wings(p, ParticleTypes.DRAGON_BREATH, 40);
+                if (ult) wings(p, ParticleTypes.WITCH, 40);
             }
             default -> { }
         }
@@ -940,7 +945,7 @@ public class RandomPowersMod implements ModInitializer {
 
     private void levelUpFx(ServerPlayer p, boolean max) {
         ServerLevel level = (ServerLevel) p.level();
-        p.playNotifySound(SoundEvents.PLAYER_LEVELUP, SoundSource.PLAYERS, 1.0F, max ? 0.8F : 1.0F);
+        cue(p, SoundEvents.PLAYER_LEVELUP, 1.0F, max ? 0.8F : 1.0F);
         sound(level, p.getX(), p.getY(), p.getZ(), SoundEvents.PLAYER_LEVELUP, 0.8F, 1.0F);
         animate(30, tick -> {
             double h = tick * 0.08;
@@ -951,7 +956,7 @@ public class RandomPowersMod implements ModInitializer {
             if (tick == 29) burst(level, ParticleTypes.TOTEM_OF_UNDYING, p.getX(), p.getY() + 2.4, p.getZ(), 30, 0.6, 0.3);
         });
         if (max) {
-            p.playNotifySound(SoundEvents.UI_TOAST_CHALLENGE_COMPLETE, SoundSource.PLAYERS, 1.0F, 1.0F);
+            cue(p, SoundEvents.UI_TOAST_CHALLENGE_COMPLETE, 1.0F, 1.0F);
             burst(level, ParticleTypes.FIREWORK, p.getX(), p.getY() + 1.0, p.getZ(), 60, 1.0, 0.25);
             sound(level, p.getX(), p.getY(), p.getZ(), SoundEvents.ENDER_DRAGON_GROWL, 0.5F, 1.4F);
         }
@@ -969,15 +974,15 @@ public class RandomPowersMod implements ModInitializer {
         Theme t = themeOf(power.id());
         ServerLevel level = (ServerLevel) player.level();
         if (special) {
-            player.playNotifySound(SoundEvents.ENDER_DRAGON_GROWL, SoundSource.PLAYERS, 0.7F, 1.0F);
+            cue(player, SoundEvents.ENDER_DRAGON_GROWL, 0.7F, 1.0F);
         } else {
-            player.playNotifySound(SoundEvents.PLAYER_LEVELUP, SoundSource.PLAYERS, 1.0F, returning ? 1.3F : 0.9F);
+            cue(player, SoundEvents.PLAYER_LEVELUP, 1.0F, returning ? 1.3F : 0.9F);
         }
         if (returning) {
             burst(level, t.accent(), player.getX(), player.getY() + 1.0, player.getZ(), 14, 0.6, 0.05);
             return;
         }
-        player.playNotifySound(SoundEvents.UI_TOAST_CHALLENGE_COMPLETE, SoundSource.PLAYERS, 0.8F, 1.0F);
+        cue(player, SoundEvents.UI_TOAST_CHALLENGE_COMPLETE, 0.8F, 1.0F);
         sound(level, player.getX(), player.getY(), player.getZ(), t.ult(), 1.0F, t.pitch());
         animate(36, tick -> {
             double f = 1.0 - tick / 36.0;
@@ -1116,7 +1121,7 @@ public class RandomPowersMod implements ModInitializer {
                 for (double d = from; d < to; d += 0.75) {
                     Vec3 c = origin.add(look.scale(1.0 + d));
                     burst(level, ParticleTypes.WITCH, c.x, c.y, c.z, 6, 0.5, 0.02);
-                    burst(level, ParticleTypes.DRAGON_BREATH, c.x, c.y, c.z, 3, 0.4, 0.01);
+                    burst(level, ParticleTypes.WITCH, c.x, c.y, c.z, 3, 0.4, 0.01);
                     burst(level, ParticleTypes.PORTAL, c.x, c.y, c.z, 8, 0.6, 0.5);
                 }
             }
@@ -1135,8 +1140,8 @@ public class RandomPowersMod implements ModInitializer {
         ServerLevel level = (ServerLevel) darling.level();
         burst(level, ParticleTypes.HEART, darling.getX(), darling.getY() + 1.5, darling.getZ(), 12, 0.6, 0.0);
         burst((ServerLevel) yandere.level(), ParticleTypes.HEART, yandere.getX(), yandere.getY() + 1.5, yandere.getZ(), 8, 0.5, 0.0);
-        darling.playNotifySound(SoundEvents.WARDEN_HEARTBEAT, SoundSource.PLAYERS, 1.5F, 1.0F);
-        yandere.playNotifySound(SoundEvents.AMETHYST_BLOCK_CHIME, SoundSource.PLAYERS, 1.0F, 0.6F);
+        cue(darling, SoundEvents.WARDEN_HEARTBEAT, 1.5F, 1.0F);
+        cue(yandere, SoundEvents.AMETHYST_BLOCK_CHIME, 1.0F, 0.6F);
         animate(20, tick -> {
             if (!darling.isAlive()) return;
             ring((ServerLevel) darling.level(), ParticleTypes.HEART, darling.getX(), darling.getY() + 0.5 + tick * 0.1,
@@ -1149,16 +1154,16 @@ public class RandomPowersMod implements ModInitializer {
     private void readyFx(ServerPlayer p, boolean ult) {
         ServerLevel level = (ServerLevel) p.level();
         if (ult) {
-            p.playNotifySound(SoundEvents.BEACON_POWER_SELECT, SoundSource.PLAYERS, 1.0F, 1.2F);
+            cue(p, SoundEvents.BEACON_POWER_SELECT, 1.0F, 1.2F);
             burst(level, ParticleTypes.ENCHANT, p.getX(), p.getY() + 1.0, p.getZ(), 30, 0.7, 0.6);
         } else {
-            p.playNotifySound(SoundEvents.EXPERIENCE_ORB_PICKUP, SoundSource.PLAYERS, 0.8F, 1.6F);
+            cue(p, SoundEvents.EXPERIENCE_ORB_PICKUP, 0.8F, 1.6F);
             burst(level, ParticleTypes.HAPPY_VILLAGER, p.getX(), p.getY() + 1.0, p.getZ(), 6, 0.5, 0.0);
         }
     }
 
     private void denyFx(ServerPlayer p) {
-        p.playNotifySound(SoundEvents.VILLAGER_NO, SoundSource.PLAYERS, 0.8F, 1.0F);
+        cue(p, SoundEvents.VILLAGER_NO, 0.8F, 1.0F);
     }
 
     // ---- per power look & sound
@@ -1196,7 +1201,7 @@ public class RandomPowersMod implements ModInitializer {
         theme("enderman",    ParticleTypes.PORTAL,          ParticleTypes.REVERSE_PORTAL,   SoundEvents.ENDERMAN_TELEPORT,      1.0F, SoundEvents.ENDERMAN_SCREAM);
         theme("zombie",      ParticleTypes.SPORE_BLOSSOM_AIR, ParticleTypes.SMOKE,          SoundEvents.ZOMBIE_AMBIENT,         0.7F, SoundEvents.ZOMBIE_VILLAGER_CONVERTED);
         theme("jester",      ParticleTypes.NOTE,            ParticleTypes.FIREWORK,         SoundEvents.FIREWORK_ROCKET_TWINKLE, 1.0F, SoundEvents.FIREWORK_ROCKET_BLAST);
-        theme("dragon",      ParticleTypes.DRAGON_BREATH,   ParticleTypes.FLAME,            SoundEvents.ENDER_DRAGON_FLAP,      0.9F, SoundEvents.ENDER_DRAGON_GROWL);
+        theme("dragon",      ParticleTypes.WITCH,   ParticleTypes.FLAME,            SoundEvents.ENDER_DRAGON_FLAP,      0.9F, SoundEvents.ENDER_DRAGON_GROWL);
         theme("frost",       ParticleTypes.CLOUD,           ParticleTypes.SNOWFLAKE,        SoundEvents.GLASS_BREAK,            1.3F, SoundEvents.BEACON_DEACTIVATE);
         theme("stormcaller", ParticleTypes.ELECTRIC_SPARK,  ParticleTypes.CLOUD,            SoundEvents.LIGHTNING_BOLT_IMPACT,  1.2F, SoundEvents.LIGHTNING_BOLT_THUNDER);
         theme("necromancer", ParticleTypes.SOUL_FIRE_FLAME, ParticleTypes.SOUL,             SoundEvents.WITHER_SHOOT,           0.8F, SoundEvents.WITHER_SPAWN);
