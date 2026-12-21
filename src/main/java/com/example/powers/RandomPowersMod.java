@@ -2476,10 +2476,10 @@ public class RandomPowersMod implements ModInitializer {
 
     private static net.minecraft.world.level.ItemLike trailItem(int i) {
         return switch (i) {
-            case 1 -> Items.PINK_DYE;
+            case 1 -> Items.GOLDEN_APPLE;
             case 2 -> Items.MUSIC_DISC_CAT;
             case 3 -> Items.ENCHANTED_BOOK;
-            default -> Items.BARRIER;
+            default -> Items.PAPER;
         };
     }
 
@@ -2536,7 +2536,7 @@ public class RandomPowersMod implements ModInitializer {
         State st = states.get(id);
         Power power = st == null ? null : powers.get(st.powerId);
         if (power == null) return;
-        for (int i = 0; i < MENU_SIZE; i++) icons.setItem(i, uiIcon(Items.GRAY_STAINED_GLASS_PANE, " ", List.of()));
+        for (int i = 0; i < MENU_SIZE; i++) icons.setItem(i, uiIcon(Items.PAPER, " ", List.of()));
 
         // Your power
         List<Component> info = new ArrayList<>();
@@ -2551,7 +2551,7 @@ public class RandomPowersMod implements ModInitializer {
 
         // Toggles
         String passive = passives.get(power.id());
-        icons.setItem(UI_PASSIVE, toggleIcon(!passivesOff.contains(id), Items.LIME_DYE, Items.RED_DYE, "Passives",
+        icons.setItem(UI_PASSIVE, toggleIcon(!passivesOff.contains(id), Items.EMERALD, Items.BARRIER, "Passives",
                 (passive == null ? "Your power has no passive." : passive)
                         + " Only your hit, hurt, kill and tick bonuses switch off. Potion buffs and your body stay."));
         icons.setItem(UI_AURA, toggleIcon(!auraOff.contains(id), Items.BLAZE_POWDER, Items.GUNPOWDER, "Aura particles",
@@ -2601,7 +2601,7 @@ public class RandomPowersMod implements ModInitializer {
         for (int i = 0; i < TRAIL_IDS.length; i++) {
             boolean locked = st.level < TRAIL_LEVEL[i];
             boolean chosen = TRAIL_IDS[i].equals(picked);
-            icons.setItem(UI_TRAIL_FIRST + i, uiIcon(locked ? Items.GRAY_DYE : trailItem(i),
+            icons.setItem(UI_TRAIL_FIRST + i, uiIcon(locked ? Items.BARRIER : trailItem(i),
                     (chosen ? "\u00a7a" : locked ? "\u00a78" : "\u00a7f") + TRAIL_NAMES[i],
                     List.of(loreLine(chosen ? "\u00a7aSelected" : locked
                             ? "\u00a7cUnlocks at level " + TRAIL_LEVEL[i] : "\u00a7eClick to use"))));
