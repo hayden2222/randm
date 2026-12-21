@@ -2167,14 +2167,198 @@ public class RandomPowersMod implements ModInitializer {
                 mod("scale", Attributes.SCALE, MULT, 0.1), mod("speed", Attributes.MOVEMENT_SPEED, MULT, 0.15),
                 mod("reach", Attributes.ENTITY_INTERACTION_RANGE, ADD, 1.5), mod("health", Attributes.MAX_HEALTH, ADD, 4));
         passive("gojo", "Infinity: arrows (and spectral arrows) can never hit you.");
-        ability("gojo", "Blue: pulls everything within 14 blocks to you, hurts it (Instant Damage) and Slows it for 3 seconds. If it kills a player, that player respawns in the NETHER. Use /ability red for Red: blasts everything within 12 blocks 10 blocks away from you, hurts it and Weakens it for 5 seconds (Red has its own cooldown). Red also blasts a crater in the blocks 5 blocks ahead of you.",
+        ability("gojo", "Blue: pulls everything within 14 blocks to you, hurts it (Instant Damage) and Slows it for 3 seconds. If it kills a player, that player respawns in the NETHER. Use /ability red for Red: fires a red orb up to 24 blocks forward that lifts the blocks around it into the air (they drop back after a few seconds) and blasts anything it touches. The orb hangs in the air for about 5 seconds: use Blue (/ability) while it is there and Blue and Red collide in a huge explosion that tears a big hole in the world (Red has its own cooldown).",
                 25, (p, server) -> blueBlast(p, server));
         ultimate("gojo", "Hollow Purple: fire a beam up to 30 blocks where you are looking. Everything in it is ERASED: Instant Damage II, Wither II for 6 seconds, Slowness V, Weakness III, Blindness and Nausea for 8 seconds and Mining Fatigue III for 10 seconds. The strain leaves you drained (Slowness II and Weakness II for 6 seconds). The beam also tears a tunnel through the blocks in its path.",
                 600, (p, server) -> hollowPurple(p));
     }
 
+    // ---- Gojo: the Red orb, and Blue + Red colliding
+
+    private static final class RedShot {
+        Vec3 pos;
+        final Vec3 dir;
+        boolean alive = true;
+        boolean moving = true;
+        final Set<UUID> hit = new HashSet<>();
+        final List<BlockPos> lifted = new ArrayList<>();
+        final List<net.minecraft.world.level.block.state.BlockState> states = new ArrayList<>();
+
+        RedShot(Vec3 pos, Vec3 dir) {
+            this.pos = pos;
+            this.dir = dir;
+        }
+    }
+
+    /** Each Gojo's current Red orb (alive while it is flying or hanging in the air). */
+    private final Map<UUID, RedShot> redShots = new HashMap<>();
+
+    private static List<LivingEntity> livingNear(ServerLevel level, Vec3 c, double r) {
+        List<LivingEntity> list = new ArrayList<>();
+        for (LivingEntity e : level.getEntitiesOfClass(LivingEntity.class,
+                new net.minecraft.world.phys.AABB(c.x - r, c.y - r, c.z - r, c.x + r, c.y + r, c.z + r))) {
+            if (e.distanceToSqr(c) <= r * r) list.add(e);
+        }
+        return list;
+    }
+
+    /** Puts lifted blocks back. Blocks inside skipRadius of skipCenter are left gone (the explosion took them). */
+    private void restoreLifted(ServerLevel level, RedShot red, Vec3 skipCenter, double skipRadius) {
+        for (int i = 0; i < red.lifted.size(); i++) {
+            BlockPos bp = red.lifted.get(i);
+            net.minecraft.world.level.block.state.BlockState st = red.states.get(i);
+            if (skipCenter != null && bp.distToCenterSqr(skipCenter.x, skipCenter.y, skipCenter.z) <= skipRadius * skipRadius) continue;
+            if (!level.getBlockState(bp).isAir()) continue;
+            boolean occupied = !level.getEntitiesOfClass(LivingEntity.class, new net.minecraft.world.phys.AABB(bp)).isEmpty();
+            if (occupied) {
+                net.minecraft.world.level.block.Block.dropResources(st, level, bp);
+            } else {
+                level.setBlock(bp, st, 3);
+            }
+        }
+        red.lifted.clear();
+        red.states.clear();
+    }
+
+    /** Red: a red orb flies forward, lifts the blocks around it and blasts whatever it touches. */
+    private void fireRed(ServerPlayer p) {
+        ServerLevel level = (ServerLevel) p.level();
+        Vec3 dir = p.getLookAngle().normalize();
+        RedShot shot = new RedShot(p.getEyePosition().add(dir.scale(1.5)), dir);
+        RedShot old = redShots.put(p.getUUID(), shot);
+        if (old != null) {
+            old.alive = false;
+            restoreLifted(level, old, null, 0.0);
+        }
+        sound(level, p.getX(), p.getY(), p.getZ(), SoundEvents.GHAST_SHOOT, 1.5F, 0.7F);
+        sound(level, p.getX(), p.getY(), p.getZ(), SoundEvents.LIGHTNING_BOLT_IMPACT, 1.0F, 0.9F);
+        burst(level, ParticleTypes.EXPLOSION, shot.pos.x, shot.pos.y, shot.pos.z, 2, 0.4, 0.0);
+        p.sendSystemMessage(Component.literal(
+                "\u00a7c\u00a7lCursed Technique Reversal: Red! \u00a7r\u00a77Use /ability now to fire Blue into it."));
+        animate(101, tick -> {
+            try {
+                redStep(p, level, shot, tick);
+            } catch (RuntimeException ex) {
+                shot.alive = false;
+                restoreLifted(level, shot, null, 0.0);
+                throw ex;
+            }
+        });
+    }
+
+    private void redStep(ServerPlayer p, ServerLevel level, RedShot shot, int tick) {
+        if (tick >= 100) {
+            if (shot.alive) {
+                shot.alive = false;
+                burst(level, ParticleTypes.FLAME, shot.pos.x, shot.pos.y, shot.pos.z, 30, 0.8, 0.1);
+                sound(level, shot.pos.x, shot.pos.y, shot.pos.z, SoundEvents.FIRECHARGE_USE, 1.0F, 0.6F);
+            }
+            restoreLifted(level, shot, null, 0.0);
+            if (redShots.get(p.getUUID()) == shot) redShots.remove(p.getUUID());
+            return;
+        }
+        if (!shot.alive) return;
+
+        boolean flying = shot.moving && tick < 40;
+        if (flying) {
+            Vec3 next = shot.pos.add(shot.dir.scale(0.6));
+            BlockPos nb = BlockPos.containing(next);
+            net.minecraft.world.level.block.state.BlockState ns = level.getBlockState(nb);
+            if (!ns.isAir() && ns.getFluidState().isEmpty() && !canChange(level, nb, 10.0F)) {
+                shot.moving = false;
+                flying = false;
+                burst(level, ParticleTypes.EXPLOSION, shot.pos.x, shot.pos.y, shot.pos.z, 2, 0.5, 0.0);
+                sound(level, shot.pos.x, shot.pos.y, shot.pos.z, SoundEvents.LIGHTNING_BOLT_IMPACT, 1.0F, 1.2F);
+            } else {
+                shot.pos = next;
+            }
+        }
+
+        Vec3 c = shot.pos;
+        burst(level, ParticleTypes.FLAME, c.x, c.y, c.z, 8, 0.35, 0.02);
+        burst(level, ParticleTypes.CRIMSON_SPORE, c.x, c.y, c.z, 10, 0.5, 0.05);
+        burst(level, ParticleTypes.CRIT, c.x, c.y, c.z, 4, 0.4, 0.3);
+        ring(level, ParticleTypes.FLAME, c.x, c.y, c.z, 0.9, 12);
+
+        if (flying) {
+            if (tick % 4 == 0) sound(level, c.x, c.y, c.z, SoundEvents.BLAZE_SHOOT, 0.5F, 0.6F);
+            // Lift the blocks around the orb (they come back later).
+            if (WORLD_EFFECTS) {
+                BlockPos cb = BlockPos.containing(c);
+                for (int dx = -3; dx <= 3; dx++) {
+                    for (int dy = -3; dy <= 3; dy++) {
+                        for (int dz = -3; dz <= 3; dz++) {
+                            if (dx * dx + dy * dy + dz * dz > 9) continue;
+                            BlockPos bp = cb.offset(dx, dy, dz);
+                            if (shot.lifted.size() >= 1500 || !canChange(level, bp, 10.0F)) continue;
+                            if (bp.distToCenterSqr(p.getX(), p.getY(), p.getZ()) < 6.25) continue; // keep the floor under Gojo
+                            shot.lifted.add(bp);
+                            shot.states.add(level.getBlockState(bp));
+                            level.setBlock(bp, Blocks.AIR.defaultBlockState(), 2);
+                        }
+                    }
+                }
+            }
+            // Blast whatever it touches, once each.
+            for (LivingEntity e : livingNear(level, c, 3.0)) {
+                if (e == p || !shot.hit.add(e.getUUID())) continue;
+                e.addEffect(new MobEffectInstance(MobEffects.INSTANT_DAMAGE, 1, 0));
+                fx(e, MobEffects.WEAKNESS, 5, 1);
+                shove(level, e, shot.dir, 8.0);
+            }
+        }
+
+        // The lifted blocks hover above where they were, as flying chunks.
+        int n = Math.min(40, shot.lifted.size());
+        for (int i = 0; i < n; i++) {
+            int idx = random.nextInt(shot.lifted.size());
+            BlockPos bp = shot.lifted.get(idx);
+            double up = 0.6 + 1.5 * Math.min(1.0, tick / 20.0) + Math.sin((tick + idx) * 0.3) * 0.2;
+            level.sendParticles(new net.minecraft.core.particles.BlockParticleOption(ParticleTypes.BLOCK, shot.states.get(idx)),
+                    bp.getX() + 0.5, bp.getY() + up, bp.getZ() + 0.5, 1, 0.15, 0.15, 0.15, 0.0);
+        }
+    }
+
+    /** Blue is fired into a hanging Red: they collide and blow a huge hole. */
+    private void redBlueCollision(ServerPlayer p, RedShot red) {
+        ServerLevel level = (ServerLevel) p.level();
+        Vec3 at = red.pos;
+        double radius = 8.0;
+        red.alive = false;
+        restoreLifted(level, red, at, radius - 0.5);
+        line(level, ParticleTypes.SOUL_FIRE_FLAME, p.getEyePosition(), at, 0.4);
+        sound(level, at.x, at.y, at.z, SoundEvents.WARDEN_SONIC_BOOM, 2.0F, 0.6F);
+        sound(level, at.x, at.y, at.z, SoundEvents.LIGHTNING_BOLT_THUNDER, 2.0F, 0.7F);
+        sound(level, at.x, at.y, at.z, SoundEvents.ENDER_DRAGON_GROWL, 1.5F, 0.8F);
+        burst(level, ParticleTypes.EXPLOSION, at.x, at.y, at.z, 14, 3.0, 0.0);
+        burst(level, ParticleTypes.WITCH, at.x, at.y, at.z, 80, 2.0, 0.4);
+        animate(16, tick -> {
+            double r = 16.0 * (tick + 1) / 16.0;
+            ring(level, ParticleTypes.WITCH, at.x, at.y, at.z, r, 60);
+            ring(level, ParticleTypes.PORTAL, at.x, at.y + 1.0, at.z, r * 0.7, 40);
+        });
+        blastBlocks(level, at, radius, 100.0F, false, Integer.MIN_VALUE);
+        for (LivingEntity e : livingNear(level, at, 14.0)) {
+            if (e == p) continue;
+            e.addEffect(new MobEffectInstance(MobEffects.INSTANT_DAMAGE, 1, 1));
+            fx(e, MobEffects.WEAKNESS, 6, 1);
+            fx(e, MobEffects.SLOWNESS, 4, 1);
+            Vec3 d = e.position().subtract(at);
+            double len = d.length();
+            shove(level, e, len < 0.01 ? new Vec3(0.0, 1.0, 0.0) : d.scale(1.0 / len), 8.0);
+        }
+        ((ServerLevel) p.level()).getServer().getPlayerList().broadcastSystemMessage(Component.literal(
+                "\u00a75\u00a7lRED AND BLUE COLLIDE! \u00a7r\u00a7e" + p.getName().getString()
+                        + " \u00a77tore a hole in the world!"), false);
+    }
+
     /** Blue: pull everything in, hurt it, and mark players so a death from it sends them to the Nether. */
     private void blueBlast(ServerPlayer p, MinecraftServer server) {
+        RedShot red = redShots.get(p.getUUID());
+        if (red != null && red.alive) {
+            redBlueCollision(p, red);
+            return;
+        }
         ServerLevel level = (ServerLevel) p.level();
         long now = System.currentTimeMillis();
         int count = 0;
@@ -2191,22 +2375,9 @@ public class RandomPowersMod implements ModInitializer {
         else p.sendSystemMessage(Component.literal("\u00a79\u00a7lCursed Technique Lapse: Blue!"));
     }
 
-    /** Red: blast everything away from you, hurt and weaken it. */
+    /** Red: fires a red orb (see fireRed). */
     private void redBlast(ServerPlayer p) {
-        ServerLevel level = (ServerLevel) p.level();
-        int count = 0;
-        redFx(p);
-        // Red also blasts a crater in the blocks ahead of you.
-        blastBlocks(level, p.getEyePosition().add(p.getLookAngle().scale(5.0)), 4.0, 10.0F, true, Integer.MIN_VALUE);
-        for (LivingEntity e : nearby(p, 12.0)) {
-            if (e.distanceToSqr(p) > 12.0 * 12.0) continue;
-            pushAway(level, e, p, 10.0);
-            e.addEffect(new MobEffectInstance(MobEffects.INSTANT_DAMAGE, 1, 0));
-            fx(e, MobEffects.WEAKNESS, 5, 1);
-            count++;
-        }
-        if (count == 0) p.sendSystemMessage(Component.literal("\u00a77Nothing in range for Red."));
-        else p.sendSystemMessage(Component.literal("\u00a7c\u00a7lCursed Technique Reversal: Red!"));
+        fireRed(p);
     }
 
     // ------------------------------------------------------------ power levels
