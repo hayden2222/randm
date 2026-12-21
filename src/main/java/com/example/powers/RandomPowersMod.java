@@ -18,6 +18,7 @@ import java.util.Properties;
 import java.util.Random;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.IntConsumer;
 
 import com.mojang.brigadier.arguments.StringArgumentType;
 import com.mojang.datafixers.util.Pair;
@@ -39,6 +40,8 @@ import net.minecraft.commands.SharedSuggestionProvider;
 import net.minecraft.commands.arguments.EntityArgument;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
+import net.minecraft.core.particles.ParticleOptions;
+import net.minecraft.core.particles.ParticleTypes;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.game.ClientboundSetEquipmentPacket;
 import net.minecraft.network.protocol.game.ClientboundSetSubtitleTextPacket;
@@ -49,6 +52,11 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.permissions.Permissions;
+import net.minecraft.sounds.SoundEvent;
+import net.minecraft.sounds.SoundEvents;
+import net.minecraft.sounds.SoundSource;
+import net.minecraft.world.InteractionHand;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.InteractionResult;
 import net.minecraft.world.effect.MobEffect;
 import net.minecraft.world.effect.MobEffectInstance;
@@ -74,6 +82,7 @@ import net.minecraft.world.phys.Vec3;
  *  - Each power has real-life style abilities: passives (fire hits, flying, kill heals...)
  *    and an active /ability with a cooldown (Phoenix heals people nearby, etc).
  *  - Operators can /power reroll and /power set.
+ *  - Every power has its own particles, sounds and animations (see "particles, sounds & animations").
  *  - Ghosts are fully invisible: they can wear armor, but other players never see it
  *    (see mixin/ClientboundSetEquipmentPacketMixin).
  */
@@ -159,6 +168,7 @@ public class RandomPowersMod implements ModInitializer {
         registerNewPowers();
         registerGojo();
         registerYandere();
+        registerEffects();
 
         saveFile = FabricLoader.getInstance().getConfigDir().resolve("random_powers.properties");
         load();
@@ -221,16 +231,19 @@ public class RandomPowersMod implements ModInitializer {
                 if (ready != null && System.currentTimeMillis() >= ready) {
                     nextUse.remove(p.getUUID());
                     p.sendSystemMessage(Component.literal("\u00a7aYour ability is ready! \u00a77/ability"));
+                    readyFx(p, false);
                 }
                 Long redReady = redNextUse.get(p.getUUID());
                 if (redReady != null && System.currentTimeMillis() >= redReady) {
                     redNextUse.remove(p.getUUID());
                     p.sendSystemMessage(Component.literal("\u00a7c\u00a7lRed \u00a7r\u00a7ais ready! \u00a77/ability red"));
+                    readyFx(p, false);
                 }
                 Long ultReady = ultNextUse.get(p.getUUID());
                 if (ultReady != null && System.currentTimeMillis() >= ultReady) {
                     ultNextUse.remove(p.getUUID());
                     p.sendSystemMessage(Component.literal("\u00a7c\u00a7lYour ULTIMATE is ready! \u00a7r\u00a77/ultimate"));
+                    readyFx(p, true);
                 }
             }
         });
@@ -255,6 +268,7 @@ public class RandomPowersMod implements ModInitializer {
         AttackEntityCallback.EVENT.register((player, world, hand, entity, hit) -> {
             if (!(player instanceof ServerPlayer sp)) return InteractionResult.PASS;
             String id = powerIdOf(sp);
+            hitFx(sp, entity, id);
             if (id.equals("fire_walker") || id.equals("dragon")) {
                 entity.igniteForSeconds(5.0F);
             } else if (entity instanceof LivingEntity target) {
@@ -304,24 +318,45 @@ public class RandomPowersMod implements ModInitializer {
             if (powerIdOf(sp).equals("gojo") && source.getDirectEntity() != null) {
                 // Infinity: arrows never land. (Matched by entity id so it works across versions.)
                 String hitBy = source.getDirectEntity().getType().toString();
-                if (hitBy.endsWith(".arrow") || hitBy.endsWith(".spectral_arrow")) return false;
+                if (hitBy.endsWith(".arrow") || hitBy.endsWith(".spectral_arrow")) {
+                    infinityFx(sp);
+                    return false;
+                }
             }
             switch (powerIdOf(sp)) {
-                case "hulk" -> fx(sp, MobEffects.STRENGTH, 6, 2);
-                case "turtle" -> fx(sp, MobEffects.RESISTANCE, 3, 1);
-                case "rabbit" -> fx(sp, MobEffects.SPEED, 5, 2);
+                case "hulk" -> {
+                    fx(sp, MobEffects.STRENGTH, 6, 2);
+                    hurtFx(sp);
+                }
+                case "turtle" -> {
+                    fx(sp, MobEffects.RESISTANCE, 3, 1);
+                    hurtFx(sp);
+                }
+                case "rabbit" -> {
+                    fx(sp, MobEffects.SPEED, 5, 2);
+                    hurtFx(sp);
+                }
                 case "enderman" -> {
-                    if (random.nextInt(5) == 0) blink(sp);
+                    if (random.nextInt(5) == 0) {
+                        ServerLevel blinkFrom = (ServerLevel) sp.level();
+                        Vec3 blinkStart = sp.position();
+                        blink(sp);
+                        teleportFx(blinkFrom, blinkStart, sp, "enderman");
+                    }
                 }
                 case "stormcaller" -> {
                     if (random.nextInt(4) == 0) {
+                        stormFx(sp);
                         for (LivingEntity e : nearby(sp, 4.0)) {
                             fx(e, MobEffects.SLOWNESS, 3, 2);
                             fx(e, MobEffects.WEAKNESS, 3, 1);
                         }
                     }
                 }
-                case "timelord" -> fx(sp, MobEffects.SPEED, 3, 3);
+                case "timelord" -> {
+                    fx(sp, MobEffects.SPEED, 3, 3);
+                    hurtFx(sp);
+                }
                 default -> { }
             }
             return true;
@@ -333,6 +368,7 @@ public class RandomPowersMod implements ModInitializer {
             if (!(source.getEntity() instanceof ServerPlayer killer) || killer == entity) return;
             gainXp(killer, entity instanceof ServerPlayer ? 5 : 1);
             String id = powerIdOf(killer);
+            killFx(killer, entity, id);
             if (id.equals("wolverine")) {
                 killer.heal(6.0F);
             } else if (id.equals("vampire")) {
@@ -365,6 +401,7 @@ public class RandomPowersMod implements ModInitializer {
             fx(sp, MobEffects.REGENERATION, 10, 2);
             fx(sp, MobEffects.RESISTANCE, 5, 3);
             for (LivingEntity e : nearby(sp, 6.0)) e.igniteForSeconds(6.0F);
+            phoenixFx(sp);
             sp.sendSystemMessage(Component.literal("\u00a76\u00a7lYOU RISE FROM THE ASHES! \u00a7r\u00a77(again in 5 minutes)"));
             return false;
         });
@@ -374,7 +411,10 @@ public class RandomPowersMod implements ModInitializer {
             if (!(entity instanceof ServerPlayer sp) || !powerIdOf(sp).equals("timelord")) return true;
             long now = System.currentTimeMillis();
             if (now < timelordReady.getOrDefault(sp.getUUID(), 0L)) return true;
+            ServerLevel rewindFrom = (ServerLevel) sp.level();
+            Vec3 rewindStart = sp.position();
             if (!rewind(sp, 10)) return true;
+            rewindFx(sp, rewindFrom, rewindStart);
             timelordReady.put(sp.getUUID(), now + 4 * 60 * 1000L);
             sp.setHealth(sp.getMaxHealth());
             fx(sp, MobEffects.RESISTANCE, 5, 3);
@@ -397,6 +437,9 @@ public class RandomPowersMod implements ModInitializer {
                                 + " \u00a77will respawn in the Nether!"), false);
             }
         });
+
+        // Runs the multi-tick particle animations (shockwaves, spirals, beams, wings...).
+        ServerTickEvents.END_SERVER_TICK.register(server -> runAnimations());
 
         registerCommands();
     }
@@ -474,6 +517,7 @@ public class RandomPowersMod implements ModInitializer {
         if (now < ready) {
             long left = (ready - now + 999) / 1000;
             ctx.getSource().sendFailure(Component.literal("Ability ready in " + left + " seconds."));
+            denyFx(p);
             return 0;
         }
         nextUse.put(p.getUUID(), now + cooldownMillis(p, ability.cooldownSeconds()));
@@ -495,6 +539,7 @@ public class RandomPowersMod implements ModInitializer {
             long left = (ready - now + 999) / 1000;
             ctx.getSource().sendFailure(Component.literal(
                     "Ultimate ready in " + (left / 60) + "m " + (left % 60) + "s."));
+            denyFx(p);
             return 0;
         }
         ultNextUse.put(p.getUUID(), now + cooldownMillis(p, ult.cooldownSeconds()));
@@ -581,6 +626,589 @@ public class RandomPowersMod implements ModInitializer {
         ctx.getSource().sendSuccess(() -> Component.literal(
                 "Set " + target.getName().getString() + " to " + power.name()), true);
         return 1;
+    }
+
+    // ================================================== particles, sounds & animations
+
+    /** Look and sound of one power. main = shockwave ring, accent = spiral and impact bursts. */
+    private record Theme(ParticleOptions main, ParticleOptions accent, SoundEvent cast, float pitch, SoundEvent ult) {}
+
+    /** A multi-tick visual: step(tick) runs once per server tick for `duration` ticks. */
+    private static final class Anim {
+        final int duration;
+        final IntConsumer step;
+        int tick = 0;
+
+        Anim(int duration, IntConsumer step) {
+            this.duration = duration;
+            this.step = step;
+        }
+    }
+
+    private static final double TAU = Math.PI * 2.0;
+    private final Map<String, Theme> themes = new HashMap<>();
+    private final List<Anim> anims = new ArrayList<>();
+    private final Theme defaultTheme = new Theme(ParticleTypes.END_ROD, ParticleTypes.ENCHANTED_HIT,
+            SoundEvents.EVOKER_CAST_SPELL, 1.0F, SoundEvents.BEACON_ACTIVATE);
+
+    // ---- low level helpers
+
+    private static void sound(ServerLevel level, double x, double y, double z, SoundEvent sound, float volume, float pitch) {
+        level.playSound(null, x, y, z, sound, SoundSource.PLAYERS, volume, pitch);
+    }
+
+    private static void burst(ServerLevel level, ParticleOptions type, double x, double y, double z,
+                              int count, double spread, double speed) {
+        level.sendParticles(type, x, y, z, count, spread, spread, spread, speed);
+    }
+
+    private static void dot(ServerLevel level, ParticleOptions type, double x, double y, double z) {
+        level.sendParticles(type, x, y, z, 1, 0.0, 0.0, 0.0, 0.0);
+    }
+
+    private static void ring(ServerLevel level, ParticleOptions type, double cx, double cy, double cz,
+                             double radius, int points) {
+        for (int i = 0; i < points; i++) {
+            double a = TAU * i / points;
+            dot(level, type, cx + Math.cos(a) * radius, cy, cz + Math.sin(a) * radius);
+        }
+    }
+
+    private static void line(ServerLevel level, ParticleOptions type, Vec3 a, Vec3 b, double spacing) {
+        Vec3 d = b.subtract(a);
+        double len = d.length();
+        if (len < 0.01) return;
+        int steps = (int) Math.max(1, Math.min(120, len / spacing));
+        for (int i = 0; i <= steps; i++) {
+            Vec3 pt = a.add(d.scale(i / (double) steps));
+            dot(level, type, pt.x, pt.y, pt.z);
+        }
+    }
+
+    private static Vec3 mid(Entity e) {
+        return new Vec3(e.getX(), e.getY() + e.getBbHeight() * 0.5, e.getZ());
+    }
+
+    private void animate(int duration, IntConsumer step) {
+        if (anims.size() < 300) anims.add(new Anim(duration, step));
+    }
+
+    private void runAnimations() {
+        if (anims.isEmpty()) return;
+        for (Anim a : new ArrayList<>(anims)) {
+            try {
+                a.step.accept(a.tick);
+            } catch (RuntimeException e) {
+                a.tick = a.duration; // never let a visual crash the server
+            }
+            if (++a.tick >= a.duration) anims.remove(a);
+        }
+    }
+
+    private Theme themeOf(String id) {
+        return themes.getOrDefault(id, defaultTheme);
+    }
+
+    // ---- ability / ultimate wrapper
+
+    /** Wraps an ability or ultimate so it plays its cast animation and sound, plus a teleport trail if it moved you. */
+    private Action withFx(String powerId, boolean ult, Action action) {
+        return (p, server) -> {
+            ServerLevel fromLevel = (ServerLevel) p.level();
+            Vec3 from = p.position();
+            castFx(p, powerId, ult);
+            action.run(p, server);
+            if (p.isAlive() && (p.level() != fromLevel || p.position().distanceToSqr(from) >= 9.0)) {
+                teleportFx(fromLevel, from, p, powerId);
+            }
+        };
+    }
+
+    /** The cast: arm swing, sound, an expanding shockwave ring, a rising spiral, and bursts on whatever it passes. */
+    private void castFx(ServerPlayer p, String id, boolean ult) {
+        Theme t = themeOf(id);
+        ServerLevel level = (ServerLevel) p.level();
+        p.swing(InteractionHand.MAIN_HAND, true);
+        double x = p.getX();
+        double y = p.getY();
+        double z = p.getZ();
+
+        sound(level, x, y, z, t.cast(), ult ? 1.5F : 1.0F, t.pitch());
+        if (ult) {
+            sound(level, x, y, z, t.ult(), 2.0F, t.pitch());
+            sound(level, x, y, z, SoundEvents.LIGHTNING_BOLT_THUNDER, 1.0F, 1.1F);
+            burst(level, ParticleTypes.FIREWORK, x, y + 1.0, z, 40, 0.8, 0.15);
+        } else {
+            burst(level, t.accent(), x, y + 1.0, z, 12, 0.5, 0.08);
+        }
+
+        double maxR = ult ? 14.0 : 7.0;
+        int dur = ult ? 26 : 14;
+        int arms = ult ? 3 : 2;
+        List<LivingEntity> targets = new ArrayList<>(
+                level.getEntitiesOfClass(LivingEntity.class, p.getBoundingBox().inflate(maxR)));
+        targets.remove(p);
+
+        animate(dur, tick -> {
+            double prev = maxR * tick / dur;
+            double r = maxR * (tick + 1) / dur;
+            double cx = p.getX();
+            double cz = p.getZ();
+            ring(level, t.main(), cx, p.getY() + 0.15, cz, r, ult ? 56 : 32);
+            if (ult) {
+                ring(level, t.accent(), cx, p.getY() + 0.15 + (tick + 1) * 0.12, cz, r * 0.6, 36);
+                if (tick % 2 == 0) {
+                    for (int h = 0; h < 16; h++) {
+                        level.sendParticles(ParticleTypes.END_ROD, cx, p.getY() + h * 0.5, cz, 1, 0.15, 0.0, 0.15, 0.01);
+                    }
+                }
+            }
+            for (int arm = 0; arm < arms; arm++) {
+                double a = tick * 0.55 + arm * TAU / arms;
+                double h = (tick % 10) * 0.22;
+                dot(level, t.accent(), cx + Math.cos(a) * 0.9, p.getY() + h, cz + Math.sin(a) * 0.9);
+            }
+            for (LivingEntity e : targets) {
+                double d = Math.hypot(e.getX() - cx, e.getZ() - cz);
+                if (d > prev && d <= r) {
+                    Vec3 m = mid(e);
+                    burst(level, t.accent(), m.x, m.y, m.z, ult ? 14 : 8, 0.35, 0.05);
+                    sound(level, m.x, m.y, m.z, SoundEvents.AMETHYST_BLOCK_CHIME, 0.7F, 0.8F + (float) (d / maxR));
+                }
+            }
+        });
+
+        switch (id) {
+            case "angel" -> wings(p, ParticleTypes.END_ROD, ult ? 40 : 16);
+            case "phoenix" -> wings(p, ParticleTypes.FLAME, ult ? 40 : 16);
+            case "dragon" -> {
+                if (ult) wings(p, ParticleTypes.DRAGON_BREATH, 40);
+            }
+            default -> { }
+        }
+    }
+
+    /** Teleport trail: portal bursts at both ends and a line of particles that draws itself between them. */
+    private void teleportFx(ServerLevel fromLevel, Vec3 from, ServerPlayer p, String id) {
+        Theme t = themeOf(id);
+        ServerLevel toLevel = (ServerLevel) p.level();
+        Vec3 to = p.position();
+        sound(fromLevel, from.x, from.y, from.z, SoundEvents.ENDERMAN_TELEPORT, 1.0F, 1.0F);
+        sound(toLevel, to.x, to.y, to.z, SoundEvents.ENDERMAN_TELEPORT, 1.0F, 1.25F);
+        burst(fromLevel, ParticleTypes.PORTAL, from.x, from.y + 1.0, from.z, 30, 0.4, 0.6);
+        burst(fromLevel, t.accent(), from.x, from.y + 1.0, from.z, 14, 0.4, 0.05);
+        burst(toLevel, ParticleTypes.PORTAL, to.x, to.y + 1.0, to.z, 30, 0.4, 0.6);
+        burst(toLevel, t.accent(), to.x, to.y + 1.0, to.z, 14, 0.4, 0.05);
+        if (fromLevel != toLevel) return;
+        Vec3 a = from.add(0.0, 1.0, 0.0);
+        Vec3 b = to.add(0.0, 1.0, 0.0);
+        int segs = 6;
+        animate(segs, tick -> {
+            Vec3 s = a.add(b.subtract(a).scale(tick / (double) segs));
+            Vec3 e = a.add(b.subtract(a).scale((tick + 1) / (double) segs));
+            line(toLevel, t.main(), s, e, 0.6);
+        });
+    }
+
+    /** Flame / feather wings that flap behind a player. */
+    private void wings(ServerPlayer p, ParticleOptions type, int duration) {
+        ServerLevel level = (ServerLevel) p.level();
+        sound(level, p.getX(), p.getY(), p.getZ(), SoundEvents.ENDER_DRAGON_FLAP, 1.0F, 1.2F);
+        animate(duration, tick -> {
+            double yaw = Math.toRadians(p.getYRot());
+            double fwdX = -Math.sin(yaw);
+            double fwdZ = Math.cos(yaw);
+            double rightX = -Math.cos(yaw);
+            double rightZ = -Math.sin(yaw);
+            double flap = Math.sin(tick * 0.45) * 0.35;
+            double grow = Math.min(1.0, (tick + 1) / 8.0);
+            if (tick % 9 == 0) sound(level, p.getX(), p.getY(), p.getZ(), SoundEvents.ENDER_DRAGON_FLAP, 0.5F, 1.5F);
+            for (int side = -1; side <= 1; side += 2) {
+                for (int i = 0; i <= 10; i++) {
+                    double u = i / 10.0;
+                    double out = (0.35 + u * 2.2) * grow;
+                    double up = p.getY() + p.getBbHeight() * 0.7 + Math.sin(u * Math.PI) * (0.9 + flap) - u * 0.4;
+                    dot(level, type, p.getX() + side * rightX * out - fwdX * 0.35, up,
+                            p.getZ() + side * rightZ * out - fwdZ * 0.35);
+                }
+            }
+        });
+    }
+
+    // ---- passive / reaction effects
+
+    /** A soft aura around you every second. Gets thicker with power level. Skipped while invisible. */
+    private void ambientFx(ServerPlayer p, Power power) {
+        if (p.isInvisible() || !p.isAlive()) return;
+        String id = power.id();
+        Theme t = themes.get(id);
+        if (t == null) return;
+        State st = states.get(p.getUUID());
+        int lvl = st == null ? 1 : st.level;
+        ServerLevel level = (ServerLevel) p.level();
+        double w = Math.max(0.6, p.getBbWidth() * 1.2);
+        int count = 2 + lvl * 2;
+        for (int i = 0; i < count; i++) {
+            double a = random.nextDouble() * TAU;
+            double r = w * (0.7 + random.nextDouble() * 0.4);
+            level.sendParticles(t.accent(), p.getX() + Math.cos(a) * r, p.getY() + random.nextDouble() * p.getBbHeight(),
+                    p.getZ() + Math.sin(a) * r, 1, 0.0, 0.05, 0.0, 0.01);
+        }
+        if (lvl >= 5) ring(level, t.main(), p.getX(), p.getY() + 0.1, p.getZ(), w, 14);
+        switch (id) {
+            case "frost" -> {
+                for (int i = 0; i < 8; i++) {
+                    double a = random.nextDouble() * TAU;
+                    double r = 1.0 + random.nextDouble() * 3.0;
+                    dot(level, ParticleTypes.SNOWFLAKE, p.getX() + Math.cos(a) * r, p.getY() + random.nextDouble() * 2.0,
+                            p.getZ() + Math.sin(a) * r);
+                }
+            }
+            case "berserker" -> {
+                if (p.getHealth() <= 6.0F) burst(level, ParticleTypes.ANGRY_VILLAGER, p.getX(), p.getY() + 1.8, p.getZ(), 3, 0.4, 0.0);
+            }
+            case "monk" -> {
+                if (p.isShiftKeyDown()) burst(level, ParticleTypes.HAPPY_VILLAGER, p.getX(), p.getY() + 1.0, p.getZ(), 6, 0.6, 0.0);
+            }
+            case "dragon" -> {
+                if (random.nextInt(4) == 0) sound(level, p.getX(), p.getY(), p.getZ(), SoundEvents.ENDER_DRAGON_FLAP, 0.4F, 1.0F);
+            }
+            default -> { }
+        }
+    }
+
+    /** Impact burst where a power-user lands a hit. */
+    private void hitFx(ServerPlayer sp, Entity target, String id) {
+        Theme t = themes.get(id);
+        if (t == null) return;
+        ServerLevel level = (ServerLevel) sp.level();
+        Vec3 m = mid(target);
+        burst(level, t.accent(), m.x, m.y, m.z, 6, 0.3, 0.05);
+        switch (id) {
+            case "fire_walker", "dragon" -> sound(level, m.x, m.y, m.z, SoundEvents.FIRECHARGE_USE, 0.5F, 1.2F);
+            case "frost" -> sound(level, m.x, m.y, m.z, SoundEvents.GLASS_BREAK, 0.4F, 1.6F);
+            case "samurai", "ninja" -> sound(level, m.x, m.y, m.z, SoundEvents.PLAYER_ATTACK_SWEEP, 0.7F, 1.4F);
+            default -> { }
+        }
+    }
+
+    /** Small flash when a power-user takes a hit and their passive kicks in. */
+    private void hurtFx(ServerPlayer sp) {
+        Theme t = themeOf(powerIdOf(sp));
+        burst((ServerLevel) sp.level(), t.accent(), sp.getX(), sp.getY() + sp.getBbHeight() * 0.6, sp.getZ(), 8, 0.4, 0.05);
+    }
+
+    /** Pop on the victim, plus a reward flourish on the killer. */
+    private void killFx(ServerPlayer killer, Entity victim, String id) {
+        ServerLevel level = (ServerLevel) killer.level();
+        Theme t = themes.get(id);
+        Vec3 m = mid(victim);
+        burst(level, t == null ? ParticleTypes.POOF : t.accent(), m.x, m.y, m.z, 14, 0.4, 0.08);
+        switch (id) {
+            case "wolverine", "vampire", "necromancer", "hunter" -> {
+                burst(level, ParticleTypes.HEART, killer.getX(), killer.getY() + 1.8, killer.getZ(), 5, 0.4, 0.0);
+                sound(level, killer.getX(), killer.getY(), killer.getZ(), SoundEvents.AMETHYST_BLOCK_RESONATE, 0.8F, 1.3F);
+            }
+            case "berserker" -> {
+                burst(level, ParticleTypes.ANGRY_VILLAGER, killer.getX(), killer.getY() + 1.8, killer.getZ(), 8, 0.5, 0.0);
+                sound(level, killer.getX(), killer.getY(), killer.getZ(), SoundEvents.RAVAGER_ROAR, 0.6F, 1.5F);
+            }
+            case "lucky_charm", "merchant", "gambler" -> {
+                burst(level, ParticleTypes.HAPPY_VILLAGER, killer.getX(), killer.getY() + 1.2, killer.getZ(), 10, 0.5, 0.0);
+                sound(level, killer.getX(), killer.getY(), killer.getZ(), SoundEvents.EXPERIENCE_ORB_PICKUP, 0.8F, 1.0F);
+            }
+            default -> { }
+        }
+    }
+
+    private void stormFx(ServerPlayer sp) {
+        ServerLevel level = (ServerLevel) sp.level();
+        sound(level, sp.getX(), sp.getY(), sp.getZ(), SoundEvents.LIGHTNING_BOLT_IMPACT, 0.7F, 1.5F);
+        ring(level, ParticleTypes.ELECTRIC_SPARK, sp.getX(), sp.getY() + 0.2, sp.getZ(), 4.0, 40);
+        burst(level, ParticleTypes.ELECTRIC_SPARK, sp.getX(), sp.getY() + 1.0, sp.getZ(), 30, 0.8, 0.3);
+    }
+
+    /** Gojo's Infinity stopping an arrow. */
+    private void infinityFx(ServerPlayer sp) {
+        ServerLevel level = (ServerLevel) sp.level();
+        ring(level, ParticleTypes.END_ROD, sp.getX(), sp.getY() + 1.0, sp.getZ(), 1.3, 24);
+        burst(level, ParticleTypes.ENCHANTED_HIT, sp.getX(), sp.getY() + 1.0, sp.getZ(), 10, 0.6, 0.1);
+        sound(level, sp.getX(), sp.getY(), sp.getZ(), SoundEvents.AMETHYST_BLOCK_CHIME, 1.0F, 1.8F);
+    }
+
+    // ---- big moments
+
+    private void levelUpFx(ServerPlayer p, boolean max) {
+        ServerLevel level = (ServerLevel) p.level();
+        p.playNotifySound(SoundEvents.PLAYER_LEVELUP, SoundSource.PLAYERS, 1.0F, max ? 0.8F : 1.0F);
+        sound(level, p.getX(), p.getY(), p.getZ(), SoundEvents.PLAYER_LEVELUP, 0.8F, 1.0F);
+        animate(30, tick -> {
+            double h = tick * 0.08;
+            for (int arm = 0; arm < 2; arm++) {
+                double a = tick * 0.5 + arm * Math.PI;
+                dot(level, ParticleTypes.TOTEM_OF_UNDYING, p.getX() + Math.cos(a), p.getY() + h, p.getZ() + Math.sin(a));
+            }
+            if (tick == 29) burst(level, ParticleTypes.TOTEM_OF_UNDYING, p.getX(), p.getY() + 2.4, p.getZ(), 30, 0.6, 0.3);
+        });
+        if (max) {
+            p.playNotifySound(SoundEvents.UI_TOAST_CHALLENGE_COMPLETE, SoundSource.PLAYERS, 1.0F, 1.0F);
+            burst(level, ParticleTypes.FIREWORK, p.getX(), p.getY() + 1.0, p.getZ(), 60, 1.0, 0.25);
+            sound(level, p.getX(), p.getY(), p.getZ(), SoundEvents.ENDER_DRAGON_GROWL, 0.5F, 1.4F);
+        }
+    }
+
+    private void levelLossFx(ServerPlayer p) {
+        ServerLevel level = (ServerLevel) p.level();
+        burst(level, ParticleTypes.SMOKE, p.getX(), p.getY() + 1.0, p.getZ(), 25, 0.5, 0.05);
+        sound(level, p.getX(), p.getY(), p.getZ(), SoundEvents.ANVIL_LAND, 0.6F, 0.6F);
+    }
+
+    /** Join / reroll popup: a swirl of power plus a fanfare only the player hears. */
+    private void titleFx(ServerPlayer player, Power power, boolean returning) {
+        boolean special = power.id().equals("dragon") || power.id().equals("timelord");
+        Theme t = themeOf(power.id());
+        ServerLevel level = (ServerLevel) player.level();
+        if (special) {
+            player.playNotifySound(SoundEvents.ENDER_DRAGON_GROWL, SoundSource.PLAYERS, 0.7F, 1.0F);
+        } else {
+            player.playNotifySound(SoundEvents.PLAYER_LEVELUP, SoundSource.PLAYERS, 1.0F, returning ? 1.3F : 0.9F);
+        }
+        if (returning) {
+            burst(level, t.accent(), player.getX(), player.getY() + 1.0, player.getZ(), 14, 0.6, 0.05);
+            return;
+        }
+        player.playNotifySound(SoundEvents.UI_TOAST_CHALLENGE_COMPLETE, SoundSource.PLAYERS, 0.8F, 1.0F);
+        sound(level, player.getX(), player.getY(), player.getZ(), t.ult(), 1.0F, t.pitch());
+        animate(36, tick -> {
+            double f = 1.0 - tick / 36.0;
+            for (int arm = 0; arm < 3; arm++) {
+                double a = tick * 0.45 + arm * TAU / 3.0;
+                double r = 0.4 + 2.2 * f;
+                double y = player.getY() + (tick / 36.0) * 2.2;
+                dot(level, ParticleTypes.ENCHANT, player.getX() + Math.cos(a) * r, y, player.getZ() + Math.sin(a) * r);
+                dot(level, t.main(), player.getX() + Math.cos(a + 1.0) * r, y, player.getZ() + Math.sin(a + 1.0) * r);
+            }
+            if (tick == 35) {
+                burst(level, t.accent(), player.getX(), player.getY() + 1.2, player.getZ(), 50, 0.8, 0.25);
+                burst(level, ParticleTypes.END_ROD, player.getX(), player.getY() + 1.2, player.getZ(), 30, 0.5, 0.2);
+            }
+        });
+    }
+
+    /** Cracking a Reroll Power core. */
+    private void crackFx(ServerPlayer p) {
+        ServerLevel level = (ServerLevel) p.level();
+        sound(level, p.getX(), p.getY(), p.getZ(), SoundEvents.GLASS_BREAK, 1.0F, 0.6F);
+        sound(level, p.getX(), p.getY(), p.getZ(), SoundEvents.TOTEM_USE, 0.8F, 1.2F);
+        burst(level, ParticleTypes.ENCHANTED_HIT, p.getX(), p.getY() + 1.2, p.getZ(), 40, 0.7, 0.3);
+        burst(level, ParticleTypes.END_ROD, p.getX(), p.getY() + 1.2, p.getZ(), 25, 0.5, 0.25);
+    }
+
+    /** Phoenix: rise from the ashes. */
+    private void phoenixFx(ServerPlayer sp) {
+        ServerLevel level = (ServerLevel) sp.level();
+        sound(level, sp.getX(), sp.getY(), sp.getZ(), SoundEvents.TOTEM_USE, 1.2F, 1.0F);
+        sound(level, sp.getX(), sp.getY(), sp.getZ(), SoundEvents.BLAZE_SHOOT, 1.2F, 0.7F);
+        burst(level, ParticleTypes.FIREWORK, sp.getX(), sp.getY() + 1.0, sp.getZ(), 50, 0.8, 0.3);
+        wings(sp, ParticleTypes.FLAME, 36);
+        animate(30, tick -> {
+            for (int arm = 0; arm < 2; arm++) {
+                double a = tick * 0.6 + arm * Math.PI;
+                double r = 0.5 + tick * 0.05;
+                dot(level, ParticleTypes.FLAME, sp.getX() + Math.cos(a) * r, sp.getY() + tick * 0.1, sp.getZ() + Math.sin(a) * r);
+            }
+            ring(level, ParticleTypes.FLAME, sp.getX(), sp.getY() + 0.1, sp.getZ(), 6.0 * (tick + 1) / 30.0, 30);
+        });
+    }
+
+    /** Timelord: a clock hand spins backwards while you snap back through time. */
+    private void rewindFx(ServerPlayer sp, ServerLevel fromLevel, Vec3 from) {
+        ServerLevel level = (ServerLevel) sp.level();
+        sound(level, sp.getX(), sp.getY(), sp.getZ(), SoundEvents.BEACON_DEACTIVATE, 1.2F, 2.0F);
+        teleportFx(fromLevel, from, sp, "timelord");
+        animate(24, tick -> {
+            double a = -tick * 0.55;
+            double cx = sp.getX();
+            double cy = sp.getY() + 1.0;
+            double cz = sp.getZ();
+            ring(level, ParticleTypes.REVERSE_PORTAL, cx, cy, cz, 1.6, 24);
+            line(level, ParticleTypes.END_ROD, new Vec3(cx, cy, cz),
+                    new Vec3(cx + Math.cos(a) * 1.6, cy, cz + Math.sin(a) * 1.6), 0.25);
+            if (tick % 6 == 0) sound(level, cx, cy, cz, SoundEvents.AMETHYST_BLOCK_CHIME, 0.7F, 2.0F - tick / 24.0F);
+        });
+    }
+
+    // ---- Gojo techniques
+
+    /** Blue: everything is sucked toward a glowing blue orb. */
+    private void blueFx(ServerPlayer p) {
+        ServerLevel level = (ServerLevel) p.level();
+        sound(level, p.getX(), p.getY(), p.getZ(), SoundEvents.ILLUSIONER_CAST_SPELL, 1.5F, 0.6F);
+        sound(level, p.getX(), p.getY(), p.getZ(), SoundEvents.BEACON_POWER_SELECT, 1.2F, 0.5F);
+        List<Vec3> starts = new ArrayList<>();
+        for (LivingEntity e : nearby(p, 14.0)) {
+            if (e.distanceToSqr(p) <= 14.0 * 14.0) starts.add(mid(e));
+        }
+        int dur = 16;
+        animate(dur, tick -> {
+            double f = 1.0 - tick / (double) dur;
+            Vec3 c = p.getEyePosition().add(p.getLookAngle().scale(1.5));
+            burst(level, ParticleTypes.SOUL_FIRE_FLAME, c.x, c.y, c.z, 4, 0.15, 0.02);
+            burst(level, ParticleTypes.ELECTRIC_SPARK, c.x, c.y, c.z, 3, 0.25, 0.1);
+            for (int k = 0; k < 24; k++) {
+                double a = tick * 0.6 + k * TAU / 24.0;
+                double r = 10.0 * f;
+                dot(level, ParticleTypes.SOUL_FIRE_FLAME, p.getX() + Math.cos(a) * r,
+                        p.getY() + 1.0 + Math.sin(a * 2.0) * 0.6, p.getZ() + Math.sin(a) * r);
+            }
+            Vec3 target = new Vec3(p.getX(), p.getY() + 1.0, p.getZ());
+            for (Vec3 s : starts) {
+                Vec3 pos = s.add(target.subtract(s).scale(tick / (double) dur));
+                burst(level, ParticleTypes.SOUL_FIRE_FLAME, pos.x, pos.y, pos.z, 2, 0.1, 0.01);
+            }
+            if (tick == dur - 1) {
+                burst(level, ParticleTypes.SOUL_FIRE_FLAME, target.x, target.y, target.z, 40, 0.8, 0.12);
+                sound(level, target.x, target.y, target.z, SoundEvents.LIGHTNING_BOLT_IMPACT, 0.8F, 0.6F);
+            }
+        });
+    }
+
+    /** Red: a violent red shockwave. */
+    private void redFx(ServerPlayer p) {
+        ServerLevel level = (ServerLevel) p.level();
+        sound(level, p.getX(), p.getY(), p.getZ(), SoundEvents.GHAST_SHOOT, 1.5F, 0.7F);
+        sound(level, p.getX(), p.getY(), p.getZ(), SoundEvents.LIGHTNING_BOLT_IMPACT, 1.2F, 0.9F);
+        burst(level, ParticleTypes.EXPLOSION, p.getX(), p.getY() + 1.0, p.getZ(), 3, 1.5, 0.0);
+        animate(12, tick -> {
+            double r = 12.0 * (tick + 1) / 12.0;
+            ring(level, ParticleTypes.FLAME, p.getX(), p.getY() + 0.3, p.getZ(), r, 48);
+            ring(level, ParticleTypes.CRIT, p.getX(), p.getY() + 1.0, p.getZ(), r * 0.8, 32);
+            ring(level, ParticleTypes.SMOKE, p.getX(), p.getY() + 0.1, p.getZ(), r * 0.6, 24);
+        });
+    }
+
+    /** Hollow Purple: blue and red orbs collide, then a purple beam tears forward. */
+    private void purpleFx(ServerPlayer p) {
+        ServerLevel level = (ServerLevel) p.level();
+        Vec3 origin = p.getEyePosition();
+        Vec3 look = p.getLookAngle();
+        Vec3 right = look.cross(new Vec3(0.0, 1.0, 0.0));
+        right = right.length() < 0.01 ? new Vec3(1.0, 0.0, 0.0) : right.normalize();
+        Vec3 side = right;
+        Vec3 orb = origin.add(look.scale(2.0));
+        sound(level, origin.x, origin.y, origin.z, SoundEvents.BEACON_ACTIVATE, 2.0F, 0.5F);
+        animate(30, tick -> {
+            if (tick < 12) {
+                double sep = 1.6 * (1.0 - tick / 12.0);
+                Vec3 blue = orb.add(side.scale(sep));
+                Vec3 red = orb.subtract(side.scale(sep));
+                burst(level, ParticleTypes.SOUL_FIRE_FLAME, blue.x, blue.y, blue.z, 4, 0.12, 0.02);
+                burst(level, ParticleTypes.FLAME, red.x, red.y, red.z, 4, 0.12, 0.02);
+                if (tick == 11) {
+                    burst(level, ParticleTypes.WITCH, orb.x, orb.y, orb.z, 40, 0.5, 0.3);
+                    sound(level, orb.x, orb.y, orb.z, SoundEvents.WARDEN_SONIC_BOOM, 2.0F, 0.8F);
+                    sound(level, orb.x, orb.y, orb.z, SoundEvents.ENDER_DRAGON_GROWL, 1.2F, 0.7F);
+                }
+            } else {
+                int s = tick - 12;
+                double from = s * 30.0 / 18.0;
+                double to = (s + 1) * 30.0 / 18.0;
+                for (double d = from; d < to; d += 0.75) {
+                    Vec3 c = origin.add(look.scale(1.0 + d));
+                    burst(level, ParticleTypes.WITCH, c.x, c.y, c.z, 6, 0.5, 0.02);
+                    burst(level, ParticleTypes.DRAGON_BREATH, c.x, c.y, c.z, 3, 0.4, 0.01);
+                    burst(level, ParticleTypes.PORTAL, c.x, c.y, c.z, 8, 0.6, 0.5);
+                }
+            }
+        });
+    }
+
+    // ---- Yandere
+
+    private void heartsAround(ServerPlayer target) {
+        burst((ServerLevel) target.level(), ParticleTypes.HEART, target.getX(), target.getY() + target.getBbHeight() + 0.2,
+                target.getZ(), 3, 0.5, 0.0);
+    }
+
+    /** Choosing a Darling: hearts for the Yandere, a creepy heartbeat only the Darling hears. */
+    private void darlingFx(ServerPlayer yandere, ServerPlayer darling) {
+        ServerLevel level = (ServerLevel) darling.level();
+        burst(level, ParticleTypes.HEART, darling.getX(), darling.getY() + 1.5, darling.getZ(), 12, 0.6, 0.0);
+        burst((ServerLevel) yandere.level(), ParticleTypes.HEART, yandere.getX(), yandere.getY() + 1.5, yandere.getZ(), 8, 0.5, 0.0);
+        darling.playNotifySound(SoundEvents.WARDEN_HEARTBEAT, SoundSource.PLAYERS, 1.5F, 1.0F);
+        yandere.playNotifySound(SoundEvents.AMETHYST_BLOCK_CHIME, SoundSource.PLAYERS, 1.0F, 0.6F);
+        animate(20, tick -> {
+            if (!darling.isAlive()) return;
+            ring((ServerLevel) darling.level(), ParticleTypes.HEART, darling.getX(), darling.getY() + 0.5 + tick * 0.1,
+                    darling.getZ(), 1.2, 6);
+        });
+    }
+
+    // ---- UI cues (only the player hears these)
+
+    private void readyFx(ServerPlayer p, boolean ult) {
+        ServerLevel level = (ServerLevel) p.level();
+        if (ult) {
+            p.playNotifySound(SoundEvents.BEACON_POWER_SELECT, SoundSource.PLAYERS, 1.0F, 1.2F);
+            burst(level, ParticleTypes.ENCHANT, p.getX(), p.getY() + 1.0, p.getZ(), 30, 0.7, 0.6);
+        } else {
+            p.playNotifySound(SoundEvents.EXPERIENCE_ORB_PICKUP, SoundSource.PLAYERS, 0.8F, 1.6F);
+            burst(level, ParticleTypes.HAPPY_VILLAGER, p.getX(), p.getY() + 1.0, p.getZ(), 6, 0.5, 0.0);
+        }
+    }
+
+    private void denyFx(ServerPlayer p) {
+        p.playNotifySound(SoundEvents.VILLAGER_NO, SoundSource.PLAYERS, 0.8F, 1.0F);
+    }
+
+    // ---- per power look & sound
+
+    private void theme(String id, ParticleOptions main, ParticleOptions accent, SoundEvent cast, float pitch, SoundEvent ult) {
+        themes.put(id, new Theme(main, accent, cast, pitch, ult));
+    }
+
+    private void registerEffects() {
+        //                                    ring                      spiral / impact              cast sound                         pitch  ultimate sound
+        theme("speedster",   ParticleTypes.CLOUD,           ParticleTypes.ELECTRIC_SPARK,   SoundEvents.FIREWORK_ROCKET_LAUNCH, 1.5F, SoundEvents.BEACON_ACTIVATE);
+        theme("kangaroo",    ParticleTypes.CLOUD,           ParticleTypes.POOF,             SoundEvents.SLIME_JUMP,             1.0F, SoundEvents.BEACON_ACTIVATE);
+        theme("tank",        ParticleTypes.CRIT,            ParticleTypes.ENCHANTED_HIT,    SoundEvents.ANVIL_LAND,             0.7F, SoundEvents.BEACON_ACTIVATE);
+        theme("cat_eyes",    ParticleTypes.CRIT,            ParticleTypes.END_ROD,          SoundEvents.PLAYER_ATTACK_SWEEP,    1.3F, SoundEvents.BEACON_POWER_SELECT);
+        theme("aquaman",     ParticleTypes.SPLASH,          ParticleTypes.BUBBLE,           SoundEvents.DOLPHIN_SPLASH,         1.0F, SoundEvents.CONDUIT_ACTIVATE);
+        theme("fire_walker", ParticleTypes.FLAME,           ParticleTypes.LAVA,             SoundEvents.BLAZE_SHOOT,            1.0F, SoundEvents.GHAST_SHOOT);
+        theme("hulk",        ParticleTypes.POOF,            ParticleTypes.ANGRY_VILLAGER,   SoundEvents.RAVAGER_ROAR,           0.8F, SoundEvents.LIGHTNING_BOLT_IMPACT);
+        theme("wolverine",   ParticleTypes.CRIT,            ParticleTypes.SWEEP_ATTACK,     SoundEvents.PLAYER_ATTACK_SWEEP,    0.8F, SoundEvents.RAVAGER_ROAR);
+        theme("ghost",       ParticleTypes.SOUL,            ParticleTypes.SCULK_SOUL,       SoundEvents.VEX_CHARGE,             0.8F, SoundEvents.ELDER_GUARDIAN_CURSE);
+        theme("lucky_charm", ParticleTypes.HAPPY_VILLAGER,  ParticleTypes.END_ROD,          SoundEvents.EXPERIENCE_ORB_PICKUP,  1.2F, SoundEvents.UI_TOAST_CHALLENGE_COMPLETE);
+        theme("cheetah",     ParticleTypes.CLOUD,           ParticleTypes.CRIT,             SoundEvents.FIREWORK_ROCKET_LAUNCH, 1.2F, SoundEvents.BEACON_POWER_SELECT);
+        theme("rabbit",      ParticleTypes.CLOUD,           ParticleTypes.COMPOSTER,        SoundEvents.RABBIT_JUMP,            1.0F, SoundEvents.FIREWORK_ROCKET_BLAST);
+        theme("miner",       ParticleTypes.CRIT,            ParticleTypes.ENCHANTED_HIT,    SoundEvents.AMETHYST_BLOCK_CHIME,   0.8F, SoundEvents.UI_TOAST_CHALLENGE_COMPLETE);
+        theme("berserker",   ParticleTypes.ANGRY_VILLAGER,  ParticleTypes.CRIT,             SoundEvents.RAVAGER_ROAR,           1.2F, SoundEvents.ENDER_DRAGON_GROWL);
+        theme("turtle",      ParticleTypes.CLOUD,           ParticleTypes.SPLASH,           SoundEvents.ANVIL_LAND,             0.6F, SoundEvents.BEACON_ACTIVATE);
+        theme("plant",       ParticleTypes.HAPPY_VILLAGER,  ParticleTypes.COMPOSTER,        SoundEvents.BONE_MEAL_USE,          1.0F, SoundEvents.AMETHYST_BLOCK_RESONATE);
+        theme("phoenix",     ParticleTypes.FLAME,           ParticleTypes.FIREWORK,         SoundEvents.BLAZE_SHOOT,            1.2F, SoundEvents.TOTEM_USE);
+        theme("merchant",    ParticleTypes.HAPPY_VILLAGER,  ParticleTypes.GLOW,             SoundEvents.VILLAGER_TRADE,         1.0F, SoundEvents.UI_TOAST_CHALLENGE_COMPLETE);
+        theme("monk",        ParticleTypes.END_ROD,         ParticleTypes.HAPPY_VILLAGER,   SoundEvents.AMETHYST_BLOCK_CHIME,   1.0F, SoundEvents.BEACON_ACTIVATE);
+        theme("vampire",     ParticleTypes.SMOKE,           ParticleTypes.HEART,            SoundEvents.BAT_TAKEOFF,            0.8F, SoundEvents.WITHER_SPAWN);
+        theme("wizard",      ParticleTypes.ENCHANT,         ParticleTypes.WITCH,            SoundEvents.EVOKER_CAST_SPELL,      1.0F, SoundEvents.EVOKER_PREPARE_SUMMON);
+        theme("spider",      ParticleTypes.WHITE_ASH,       ParticleTypes.CRIT,             SoundEvents.SPIDER_AMBIENT,         1.0F, SoundEvents.SPIDER_HURT);
+        theme("ninja",       ParticleTypes.LARGE_SMOKE,     ParticleTypes.SWEEP_ATTACK,     SoundEvents.PLAYER_ATTACK_SWEEP,    1.5F, SoundEvents.ENDERMAN_TELEPORT);
+        theme("angel",       ParticleTypes.END_ROD,         ParticleTypes.GLOW,             SoundEvents.AMETHYST_BLOCK_CHIME,   1.5F, SoundEvents.BEACON_ACTIVATE);
+        theme("enderman",    ParticleTypes.PORTAL,          ParticleTypes.REVERSE_PORTAL,   SoundEvents.ENDERMAN_TELEPORT,      1.0F, SoundEvents.ENDERMAN_SCREAM);
+        theme("zombie",      ParticleTypes.SPORE_BLOSSOM_AIR, ParticleTypes.SMOKE,          SoundEvents.ZOMBIE_AMBIENT,         0.7F, SoundEvents.ZOMBIE_VILLAGER_CONVERTED);
+        theme("jester",      ParticleTypes.NOTE,            ParticleTypes.FIREWORK,         SoundEvents.FIREWORK_ROCKET_TWINKLE, 1.0F, SoundEvents.FIREWORK_ROCKET_BLAST);
+        theme("dragon",      ParticleTypes.DRAGON_BREATH,   ParticleTypes.FLAME,            SoundEvents.ENDER_DRAGON_FLAP,      0.9F, SoundEvents.ENDER_DRAGON_GROWL);
+        theme("frost",       ParticleTypes.CLOUD,           ParticleTypes.SNOWFLAKE,        SoundEvents.GLASS_BREAK,            1.3F, SoundEvents.BEACON_DEACTIVATE);
+        theme("stormcaller", ParticleTypes.ELECTRIC_SPARK,  ParticleTypes.CLOUD,            SoundEvents.LIGHTNING_BOLT_IMPACT,  1.2F, SoundEvents.LIGHTNING_BOLT_THUNDER);
+        theme("necromancer", ParticleTypes.SOUL_FIRE_FLAME, ParticleTypes.SOUL,             SoundEvents.WITHER_SHOOT,           0.8F, SoundEvents.WITHER_SPAWN);
+        theme("samurai",     ParticleTypes.SWEEP_ATTACK,    ParticleTypes.CRIT,             SoundEvents.PLAYER_ATTACK_CRIT,     1.0F, SoundEvents.LIGHTNING_BOLT_IMPACT);
+        theme("shadow",      ParticleTypes.LARGE_SMOKE,     ParticleTypes.SQUID_INK,        SoundEvents.ENDERMAN_TELEPORT,      0.6F, SoundEvents.ELDER_GUARDIAN_CURSE);
+        theme("gambler",     ParticleTypes.HAPPY_VILLAGER,  ParticleTypes.FIREWORK,         SoundEvents.EXPERIENCE_ORB_PICKUP,  1.0F, SoundEvents.UI_TOAST_CHALLENGE_COMPLETE);
+        theme("sandman",     ParticleTypes.POOF,            ParticleTypes.ASH,              SoundEvents.ENDER_DRAGON_FLAP,      1.2F, SoundEvents.RAVAGER_ROAR);
+        theme("gravity",     ParticleTypes.REVERSE_PORTAL,  ParticleTypes.ENCHANT,          SoundEvents.ENDERMAN_TELEPORT,      0.5F, SoundEvents.END_PORTAL_SPAWN);
+        theme("hunter",      ParticleTypes.CRIT,            ParticleTypes.ENCHANTED_HIT,    SoundEvents.ARROW_SHOOT,            1.0F, SoundEvents.RAVAGER_ROAR);
+        theme("timelord",    ParticleTypes.REVERSE_PORTAL,  ParticleTypes.END_ROD,          SoundEvents.BEACON_DEACTIVATE,      1.5F, SoundEvents.BEACON_ACTIVATE);
+        theme("gojo",        ParticleTypes.ELECTRIC_SPARK,  ParticleTypes.SOUL_FIRE_FLAME,  SoundEvents.ILLUSIONER_CAST_SPELL,  1.2F, SoundEvents.WARDEN_SONIC_BOOM);
+        theme("yandere",     ParticleTypes.HEART,           ParticleTypes.CRIMSON_SPORE,    SoundEvents.VEX_CHARGE,             1.2F, SoundEvents.GHAST_SCREAM);
     }
 
     // ------------------------------------------------------------ ghost armor
@@ -770,6 +1398,7 @@ public class RandomPowersMod implements ModInitializer {
     // -------------------------------------------------------------- passives
 
     private void passiveTick(ServerPlayer player, Power power) {
+        ambientFx(player, power);
         switch (power.id()) {
             case "yandere" -> yanderePassive(player);
             case "ghost" -> {
@@ -923,7 +1552,7 @@ public class RandomPowersMod implements ModInitializer {
     }
 
     private void ultimate(String powerId, String text, int cooldownSeconds, Action action) {
-        ultimates.put(powerId, new Ultimate(text, cooldownSeconds, action));
+        ultimates.put(powerId, new Ultimate(text, cooldownSeconds, withFx(powerId, true, action)));
     }
 
     private static List<ServerPlayer> playersNear(ServerPlayer p, MinecraftServer server, double radius) {
@@ -935,7 +1564,7 @@ public class RandomPowersMod implements ModInitializer {
     }
 
     private void ability(String powerId, String text, int cooldownSeconds, Action action) {
-        abilities.put(powerId, new Ability(text, cooldownSeconds, action));
+        abilities.put(powerId, new Ability(text, cooldownSeconds, withFx(powerId, false, action)));
     }
 
     private void registerAbilities() {
@@ -1456,6 +2085,7 @@ public class RandomPowersMod implements ModInitializer {
         ServerLevel level = (ServerLevel) p.level();
         long now = System.currentTimeMillis();
         int count = 0;
+        blueFx(p);
         for (LivingEntity e : nearby(p, 14.0)) {
             if (e.distanceToSqr(p) > 14.0 * 14.0) continue;
             pullToward(level, e, p);
@@ -1472,6 +2102,7 @@ public class RandomPowersMod implements ModInitializer {
     private void redBlast(ServerPlayer p) {
         ServerLevel level = (ServerLevel) p.level();
         int count = 0;
+        redFx(p);
         for (LivingEntity e : nearby(p, 12.0)) {
             if (e.distanceToSqr(p) > 12.0 * 12.0) continue;
             pushAway(level, e, p, 10.0);
@@ -1501,6 +2132,7 @@ public class RandomPowersMod implements ModInitializer {
         st.level = levelForXp(st.xp);
         dirty = true;
         if (st.level > before) {
+            levelUpFx(p, st.level == LEVEL_XP.length);
             p.sendSystemMessage(Component.literal("\u00a76\u00a7lLEVEL UP! \u00a7r\u00a7eYour power is now level "
                     + st.level + " \u00a77(+1 heart, -10% cooldowns, stronger buffs at levels 3 and 5)"));
             if (st.level == LEVEL_XP.length) {
@@ -1518,6 +2150,7 @@ public class RandomPowersMod implements ModInitializer {
         st.level--;
         st.xp = LEVEL_XP[st.level - 1];
         dirty = true;
+        levelLossFx(p);
         p.sendSystemMessage(Component.literal("\u00a7c\u00a7lLEVEL LOST! \u00a7r\u00a77Dying drops your power to level " + st.level + "."));
     }
 
@@ -1590,6 +2223,7 @@ public class RandomPowersMod implements ModInitializer {
             fx(p, MobEffects.SPEED, 3, 1);
             fx(p, MobEffects.REGENERATION, 3, 0);
             fx(darling, MobEffects.RESISTANCE, 3, 0);
+            if (random.nextInt(3) == 0) heartsAround(darling);
         } else if (dist > 40.0) {
             fx(p, MobEffects.WEAKNESS, 3, 0);
             fx(p, MobEffects.SLOWNESS, 3, 0);
@@ -1604,6 +2238,7 @@ public class RandomPowersMod implements ModInitializer {
             return;
         }
         darlings.put(p.getUUID(), target.getUUID());
+        darlingFx(p, target);
         fx(target, MobEffects.GLOWING, 10, 0);
         fx(p, MobEffects.SPEED, 10, 2);
         target.sendSystemMessage(Component.literal("\u00a74\u00a7oYou feel someone watching you..."));
@@ -1628,12 +2263,17 @@ public class RandomPowersMod implements ModInitializer {
         if (now < ready) {
             long left = (ready - now + 999) / 1000;
             ctx.getSource().sendFailure(Component.literal("Tether ready in " + left + " seconds."));
+            denyFx(p);
             return 0;
         }
         tetherNextUse.put(p.getUUID(), now + cooldownMillis(p, 60));
+        ServerLevel tetherFrom = (ServerLevel) p.level();
+        Vec3 tetherStart = p.position();
         p.teleportTo((ServerLevel) darling.level(), darling.getX() + 1.0, darling.getY(), darling.getZ(),
                 Set.of(), p.getYRot(), p.getXRot(), true);
         fx(darling, MobEffects.SLOWNESS, 2, 2);
+        teleportFx(tetherFrom, tetherStart, p, "yandere");
+        darlingFx(p, darling);
         darling.sendSystemMessage(Component.literal("\u00a74\u00a7oSomeone is standing right behind you..."));
         return 1;
     }
@@ -1691,6 +2331,7 @@ public class RandomPowersMod implements ModInitializer {
         if (now < ready) {
             long left = (ready - now + 999) / 1000;
             ctx.getSource().sendFailure(Component.literal("Red ready in " + left + " seconds."));
+            denyFx(p);
             return 0;
         }
         redNextUse.put(p.getUUID(), now + cooldownMillis(p, 25));
@@ -1703,6 +2344,7 @@ public class RandomPowersMod implements ModInitializer {
         Vec3 origin = p.getEyePosition();
         Vec3 look = p.getLookAngle();
         int hit = 0;
+        purpleFx(p);
         for (LivingEntity e : nearby(p, 30.0)) {
             Vec3 v = e.getEyePosition().subtract(origin);
             double along = v.dot(look);
@@ -1820,7 +2462,7 @@ public class RandomPowersMod implements ModInitializer {
     // ------------------------------------------------- screen popup + reroll core
 
     /** Big title in the middle of the screen showing which power you have. */
-    private static void showTitle(ServerPlayer player, Power power, boolean returning) {
+    private void showTitle(ServerPlayer player, Power power, boolean returning) {
         boolean special = power.id().equals("dragon") || power.id().equals("timelord");
         String color = special ? "\u00a7b\u00a7l" : "\u00a76\u00a7l";
         String sub;
@@ -1830,6 +2472,7 @@ public class RandomPowersMod implements ModInitializer {
         player.connection.send(new ClientboundSetTitlesAnimationPacket(10, 80, 20));
         player.connection.send(new ClientboundSetSubtitleTextPacket(Component.literal(sub)));
         player.connection.send(new ClientboundSetTitleTextPacket(Component.literal(color + power.name().toUpperCase())));
+        titleFx(player, power, returning);
     }
 
     /** The Reroll Power core is a heavy core that carries a hidden marker from the crafting recipe. */
@@ -1846,6 +2489,7 @@ public class RandomPowersMod implements ModInitializer {
         ItemStack stack = sp.getItemInHand(hand);
         if (!isRerollItem(stack)) return InteractionResult.PASS;
         MinecraftServer server = ((ServerLevel) sp.level()).getServer();
+        crackFx(sp);
         Power power = doReroll(sp, server);
         stack.shrink(1);
         server.getPlayerList().broadcastSystemMessage(Component.literal(
