@@ -146,7 +146,7 @@ public class RandomPowersMod implements ModInitializer {
     /** Yandere: who each Yandere is obsessed with (yandere uuid -> darling uuid). */
     private final Map<UUID, UUID> darlings = new HashMap<>();
     private final Map<UUID, Long> tetherNextUse = new HashMap<>();
-    /** Power levels: total xp needed for levels 1..5. A mob kill is worth 1 xp, a player kill 5. */
+    /** Power levels: total xp needed for levels 1..5. Only killing players gives xp (5 per kill); mobs give none. */
     private static final int[] LEVEL_XP = {0, 10, 30, 60, 100};
     private boolean dirty = false;
     private final Set<UUID> pendingEnd = new HashSet<>();
@@ -464,7 +464,7 @@ public class RandomPowersMod implements ModInitializer {
         ServerLivingEntityEvents.AFTER_DEATH.register((entity, source) -> {
             if (entity instanceof ServerPlayer victim) loseLevel(victim);
             if (!(source.getEntity() instanceof ServerPlayer killer) || killer == entity) return;
-            gainXp(killer, entity instanceof ServerPlayer ? 5 : 1);
+            if (entity instanceof ServerPlayer) gainXp(killer, 5);
             String id = powerIdOf(killer);
             killFx(killer, entity, id);
             if (passivesOff.contains(killer.getUUID())) return;
@@ -2455,7 +2455,7 @@ public class RandomPowersMod implements ModInitializer {
     private static final int UI_CLOSE = 49;
 
     private static final String[] TRAIL_IDS = {"none", "hearts", "notes", "magic"};
-    private static final String[] TRAIL_NAMES = {"No trail", "Heart trail", "Music trail", "Magic trail"};
+    private static final String[] TRAIL_NAMES = {"Trail off", "Heart trail", "Music trail", "Magic trail"};
     private static final int[] TRAIL_LEVEL = {1, 2, 3, 4};
 
     private static ParticleOptions trailParticle(String id) {
@@ -2603,7 +2603,7 @@ public class RandomPowersMod implements ModInitializer {
             boolean chosen = TRAIL_IDS[i].equals(picked);
             icons.setItem(UI_TRAIL_FIRST + i, uiIcon(locked ? Items.BARRIER : trailItem(i),
                     (chosen ? "\u00a7a" : locked ? "\u00a78" : "\u00a7f") + TRAIL_NAMES[i],
-                    List.of(loreLine(chosen ? "\u00a7aSelected" : locked
+                    List.of(loreLine(chosen ? (i == 0 ? "\u00a7aSelected" : "\u00a7aSelected \u00a77(click again to turn off)") : locked
                             ? "\u00a7cUnlocks at level " + TRAIL_LEVEL[i] : "\u00a7eClick to use"))));
         }
 
@@ -2675,7 +2675,7 @@ public class RandomPowersMod implements ModInitializer {
                     p.sendSystemMessage(Component.literal("\u00a7cThat trail unlocks at level " + TRAIL_LEVEL[t] + "."));
                     return;
                 }
-                if (t == 0) trails.remove(id);
+                if (t == 0 || TRAIL_IDS[t].equals(trails.get(id))) trails.remove(id);
                 else trails.put(id, TRAIL_IDS[t]);
             }
         }
