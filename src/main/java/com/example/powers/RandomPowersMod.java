@@ -733,7 +733,6 @@ public class RandomPowersMod implements ModInitializer {
     private void castFx(ServerPlayer p, String id, boolean ult) {
         Theme t = themeOf(id);
         ServerLevel level = (ServerLevel) p.level();
-        p.swing(InteractionHand.MAIN_HAND);
         double x = p.getX();
         double y = p.getY();
         double z = p.getZ();
