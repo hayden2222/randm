@@ -1894,7 +1894,7 @@ public class RandomPowersMod implements ModInitializer {
         ability("stormcaller", "Gust: everything within 10 blocks is thrown into the air (Levitation for 2 seconds) and Slowed for 5 seconds, and you get Speed III and Slow Falling for 8 seconds. Lightning strikes up to 2 things near you.", 30, (p, server) -> {
             List<LivingEntity> bolts = new ArrayList<>(nearby(p, 10.0));
             Collections.shuffle(bolts, random);
-            for (int i = 0; i < Math.min(2, bolts.size()); i++) strike((ServerLevel) p.level(), bolts.get(i).position());
+            for (int i = 0; i < Math.min(2, bolts.size()); i++) strike((ServerLevel) p.level(), bolts.get(i));
             for (LivingEntity e : nearby(p, 10.0)) {
                 fx(e, MobEffects.LEVITATION, 2, 0);
                 fx(e, MobEffects.SLOWNESS, 5, 1);
@@ -1905,7 +1905,7 @@ public class RandomPowersMod implements ModInitializer {
         ultimate("stormcaller", "Tempest: everything within 15 blocks is lifted (Levitation for 3 seconds), Blinded and Weakened II for 6 seconds, and you get Speed IV, Strength III, Resistance II and Slow Falling for 15 seconds. Lightning strikes up to 6 things within 15 blocks.", 300, (p, server) -> {
             List<LivingEntity> bolts = new ArrayList<>(nearby(p, 15.0));
             Collections.shuffle(bolts, random);
-            for (int i = 0; i < Math.min(6, bolts.size()); i++) strike((ServerLevel) p.level(), bolts.get(i).position());
+            for (int i = 0; i < Math.min(6, bolts.size()); i++) strike((ServerLevel) p.level(), bolts.get(i));
             for (LivingEntity e : nearby(p, 15.0)) {
                 fx(e, MobEffects.LEVITATION, 3, 0);
                 fx(e, MobEffects.BLINDNESS, 6, 0);
@@ -2680,7 +2680,10 @@ public class RandomPowersMod implements ModInitializer {
                 for (int dy = -4; dy <= 4; dy++) {
                     BlockPos pos = c.offset(dx, dy, dz);
                     net.minecraft.world.level.block.state.BlockState st = level.getBlockState(pos);
-                    if (!st.is(net.minecraft.tags.BlockTags.DIRT) && !st.is(net.minecraft.tags.BlockTags.BASE_STONE_OVERWORLD)) continue;
+                    boolean natural = st.is(Blocks.DIRT) || st.is(Blocks.GRASS_BLOCK) || st.is(Blocks.COARSE_DIRT)
+                            || st.is(Blocks.PODZOL) || st.is(Blocks.STONE) || st.is(Blocks.GRANITE)
+                            || st.is(Blocks.DIORITE) || st.is(Blocks.ANDESITE);
+                    if (!natural) continue;
                     if (!level.getBlockState(pos.above()).isAir() || !canChange(level, pos, 5.0F)) continue;
                     level.setBlockAndUpdate(pos, Blocks.SAND.defaultBlockState());
                 }
@@ -2688,14 +2691,23 @@ public class RandomPowersMod implements ModInitializer {
         }
     }
 
-    /** Stormcaller: a real lightning bolt. */
-    private void strike(ServerLevel level, Vec3 at) {
+    /** Stormcaller: a lightning strike on a target (sound, sparks, damage and fire). */
+    private void strike(ServerLevel level, LivingEntity target) {
         if (!WORLD_EFFECTS) return;
-        net.minecraft.world.entity.LightningBolt bolt = net.minecraft.world.entity.EntityType.LIGHTNING_BOLT.create(
-                level, net.minecraft.world.entity.EntitySpawnReason.TRIGGERED);
-        if (bolt == null) return;
-        bolt.setPos(at.x, at.y, at.z);
-        level.addFreshEntity(bolt);
+        Vec3 at = target.position();
+        sound(level, at.x, at.y, at.z, SoundEvents.LIGHTNING_BOLT_THUNDER, 1.5F, 1.0F);
+        sound(level, at.x, at.y, at.z, SoundEvents.LIGHTNING_BOLT_IMPACT, 1.5F, 1.2F);
+        for (int h = 0; h < 24; h++) {
+            burst(level, ParticleTypes.ELECTRIC_SPARK, at.x, at.y + h * 0.5, at.z, 4, 0.15, 0.05);
+        }
+        burst(level, ParticleTypes.END_ROD, at.x, at.y + 1.0, at.z, 12, 0.4, 0.2);
+        target.addEffect(new MobEffectInstance(MobEffects.INSTANT_DAMAGE, 1, 1));
+        target.igniteForSeconds(4.0F);
+        BlockPos feet = BlockPos.containing(at);
+        if (level.getBlockState(feet).isAir()
+                && level.getBlockState(feet.below()).isFaceSturdy(level, feet.below(), net.minecraft.core.Direction.UP)) {
+            level.setBlockAndUpdate(feet, Blocks.FIRE.defaultBlockState());
+        }
     }
 
     /** Miner: breaks every ore in range and drops it. */
@@ -2710,10 +2722,8 @@ public class RandomPowersMod implements ModInitializer {
                     if (dx * dx + dy * dy + dz * dz > radius * radius) continue;
                     BlockPos pos = c.offset(dx, dy, dz);
                     net.minecraft.world.level.block.state.BlockState st = level.getBlockState(pos);
-                    boolean ore = st.is(net.minecraft.tags.BlockTags.COAL_ORES) || st.is(net.minecraft.tags.BlockTags.IRON_ORES)
-                            || st.is(net.minecraft.tags.BlockTags.GOLD_ORES) || st.is(net.minecraft.tags.BlockTags.DIAMOND_ORES)
-                            || st.is(net.minecraft.tags.BlockTags.EMERALD_ORES) || st.is(net.minecraft.tags.BlockTags.COPPER_ORES)
-                            || st.is(net.minecraft.tags.BlockTags.LAPIS_ORES) || st.is(net.minecraft.tags.BlockTags.REDSTONE_ORES);
+                    boolean ore = net.minecraft.core.registries.BuiltInRegistries.BLOCK.getKey(st.getBlock())
+                            .getPath().endsWith("_ore");
                     if (!ore || !canChange(level, pos, 10.0F)) continue;
                     level.destroyBlock(pos, true);
                     if (++count >= 200) return count;
