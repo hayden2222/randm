@@ -108,6 +108,8 @@ public class RandomPowersMod implements ModInitializer {
 
     private static final class State {
         String powerId;
+        int level = 1;
+        int xp = 0;
     }
 
     private final Random random = new Random();
@@ -130,6 +132,12 @@ public class RandomPowersMod implements ModInitializer {
     /** Join popup: uuid -> {seconds left before showing, 1 if returning}. */
     private final Map<UUID, int[]> pendingTitle = new HashMap<>();
     private final Map<UUID, Long> redNextUse = new HashMap<>();
+    /** Yandere: who each Yandere is obsessed with (yandere uuid -> darling uuid). */
+    private final Map<UUID, UUID> darlings = new HashMap<>();
+    private final Map<UUID, Long> tetherNextUse = new HashMap<>();
+    /** Power levels: total xp needed for levels 1..5. A mob kill is worth 1 xp, a player kill 5. */
+    private static final int[] LEVEL_XP = {0, 10, 30, 60, 100};
+    private boolean dirty = false;
     private final Set<UUID> pendingEnd = new HashSet<>();
     private final Map<UUID, State> states = new HashMap<>();
     private Path saveFile;
@@ -150,6 +158,7 @@ public class RandomPowersMod implements ModInitializer {
         registerPassiveTexts();
         registerNewPowers();
         registerGojo();
+        registerYandere();
 
         saveFile = FabricLoader.getInstance().getConfigDir().resolve("random_powers.properties");
         load();
@@ -183,6 +192,10 @@ public class RandomPowersMod implements ModInitializer {
             if (tickCounter % 20 != 0) return;
             boolean refreshEffects = tickCounter >= 100;
             if (refreshEffects) tickCounter = 0;
+            if (dirty) {
+                dirty = false;
+                save();
+            }
             for (ServerPlayer p : new ArrayList<>(server.getPlayerList().getPlayers())) {
                 if (p.isAlive() && pendingEnd.remove(p.getUUID())) sendToOuterEnd(p, server);
                 if (p.isAlive() && pendingNether.remove(p.getUUID())) sendToNether(p, server);
@@ -197,9 +210,13 @@ public class RandomPowersMod implements ModInitializer {
                 Power power = powers.get(state.powerId);
                 if (power == null) continue;
                 applyBody(p, power);
+                applyLevel(p, state);
                 passiveTick(p, power);
                 if (power.id().equals("timelord")) recordHistory(p);
-                if (refreshEffects) apply(p, power);
+                if (refreshEffects) {
+                    apply(p, power);
+                    applyLevelBoost(p, power, state);
+                }
                 Long ready = nextUse.get(p.getUUID());
                 if (ready != null && System.currentTimeMillis() >= ready) {
                     nextUse.remove(p.getUUID());
@@ -272,6 +289,17 @@ public class RandomPowersMod implements ModInitializer {
 
         // When-hurt passives.
         ServerLivingEntityEvents.ALLOW_DAMAGE.register((entity, source, amount) -> {
+            // Yandere jealousy: whoever hurts a Darling gets marked.
+            if (entity instanceof ServerPlayer darling && source.getEntity() instanceof LivingEntity attacker
+                    && attacker != darling) {
+                for (Map.Entry<UUID, UUID> pair : darlings.entrySet()) {
+                    if (pair.getValue().equals(darling.getUUID()) && !pair.getKey().equals(attacker.getUUID())) {
+                        fx(attacker, MobEffects.WEAKNESS, 10, 0);
+                        fx(attacker, MobEffects.SLOWNESS, 6, 1);
+                        fx(attacker, MobEffects.GLOWING, 10, 0);
+                    }
+                }
+            }
             if (!(entity instanceof ServerPlayer sp)) return true;
             if (powerIdOf(sp).equals("gojo") && source.getDirectEntity() != null) {
                 // Infinity: arrows never land. (Matched by entity id so it works across versions.)
@@ -301,7 +329,9 @@ public class RandomPowersMod implements ModInitializer {
 
         // Wolverine heals on kills, Berserker gets pumped up on kills.
         ServerLivingEntityEvents.AFTER_DEATH.register((entity, source) -> {
+            if (entity instanceof ServerPlayer victim) loseLevel(victim);
             if (!(source.getEntity() instanceof ServerPlayer killer) || killer == entity) return;
+            gainXp(killer, entity instanceof ServerPlayer ? 5 : 1);
             String id = powerIdOf(killer);
             if (id.equals("wolverine")) {
                 killer.heal(6.0F);
@@ -387,7 +417,8 @@ public class RandomPowersMod implements ModInitializer {
             // /ability  (anyone): use your power's active ability
             dispatcher.register(Commands.literal("ability").executes(ctx -> useAbility(ctx))
                     .then(Commands.literal("blue").executes(ctx -> useAbility(ctx)))
-                    .then(Commands.literal("red").executes(ctx -> useRed(ctx))));
+                    .then(Commands.literal("red").executes(ctx -> useRed(ctx)))
+                    .then(Commands.literal("tether").executes(ctx -> useTether(ctx))));
             // /ultimate  (anyone): your power's big move, with a long cooldown
             dispatcher.register(Commands.literal("ultimate").executes(ctx -> useUltimate(ctx)));
             dispatcher.register(Commands.literal("power")
@@ -445,7 +476,7 @@ public class RandomPowersMod implements ModInitializer {
             ctx.getSource().sendFailure(Component.literal("Ability ready in " + left + " seconds."));
             return 0;
         }
-        nextUse.put(p.getUUID(), now + ability.cooldownSeconds() * 1000L);
+        nextUse.put(p.getUUID(), now + cooldownMillis(p, ability.cooldownSeconds()));
         ability.action().run(p, ctx.getSource().getServer());
         return 1;
     }
@@ -466,7 +497,7 @@ public class RandomPowersMod implements ModInitializer {
                     "Ultimate ready in " + (left / 60) + "m " + (left % 60) + "s."));
             return 0;
         }
-        ultNextUse.put(p.getUUID(), now + ult.cooldownSeconds() * 1000L);
+        ultNextUse.put(p.getUUID(), now + cooldownMillis(p, ult.cooldownSeconds()));
         ult.action().run(p, ctx.getSource().getServer());
         String title = ult.text().substring(0, ult.text().indexOf(':'));
         ctx.getSource().getServer().getPlayerList().broadcastSystemMessage(Component.literal(
@@ -480,7 +511,8 @@ public class RandomPowersMod implements ModInitializer {
         for (ServerPlayer p : ctx.getSource().getServer().getPlayerList().getPlayers()) {
             Power power = powers.get(powerIdOf(p));
             sb.append("\n\u00a7e").append(p.getName().getString()).append(" \u00a77- \u00a7f")
-              .append(power == null ? "none" : power.name());
+              .append(power == null ? "none" : power.name())
+              .append(" \u00a77Lv ").append(states.get(p.getUUID()) == null ? 1 : states.get(p.getUUID()).level);
         }
         String text = sb.toString();
         ctx.getSource().sendSuccess(() -> Component.literal(text), false);
@@ -628,6 +660,12 @@ public class RandomPowersMod implements ModInitializer {
                 "\u00a76\u00a7lYOUR POWER" + (returning ? "" : " (NEW)") + ": \u00a7r\u00a7e" + power.name()));
         player.sendSystemMessage(Component.literal("\u00a7a+ " + power.upside()));
         player.sendSystemMessage(Component.literal("\u00a7c- " + power.downside()));
+        State lvl = states.get(player.getUUID());
+        if (lvl != null) {
+            player.sendSystemMessage(Component.literal("\u00a76* Level " + lvl.level + " \u00a77(" + lvl.xp + " xp"
+                    + (lvl.level < LEVEL_XP.length ? ", next level at " + LEVEL_XP[lvl.level] : ", MAX LEVEL")
+                    + "): +" + (lvl.level - 1) + " hearts, -" + (lvl.level - 1) * 10 + "% cooldowns"));
+        }
         Body body = bodies.get(power.id());
         if (body != null) {
             player.sendSystemMessage(Component.literal("\u00a7b~ Body: " + body.text()));
@@ -664,6 +702,10 @@ public class RandomPowersMod implements ModInitializer {
         if (old.id().equals("ghost")) revokeFlight(player);
         if (old.id().equals("timelord")) history.remove(player.getUUID());
         redNextUse.remove(player.getUUID());
+        if (old.id().equals("yandere")) {
+            darlings.remove(player.getUUID());
+            tetherNextUse.remove(player.getUUID());
+        }
         for (Holder<MobEffect> effect : old.buffs()) player.removeEffect(effect);
         for (Holder<MobEffect> effect : old.debuffs()) player.removeEffect(effect);
         Body body = bodies.get(old.id());
@@ -701,6 +743,10 @@ public class RandomPowersMod implements ModInitializer {
                 String[] parts = props.getProperty(key).split(",");
                 State state = new State();
                 state.powerId = parts[0];
+                if (parts.length >= 3) {
+                    state.level = Math.max(1, Math.min(LEVEL_XP.length, Integer.parseInt(parts[1].trim())));
+                    state.xp = Math.max(0, Integer.parseInt(parts[2].trim()));
+                }
                 states.put(UUID.fromString(key), state);
             } catch (IllegalArgumentException e) {
                 System.err.println("[random_powers] Skipping bad save entry: " + key);
@@ -712,10 +758,10 @@ public class RandomPowersMod implements ModInitializer {
         Properties props = new Properties();
         for (Map.Entry<UUID, State> entry : states.entrySet()) {
             props.setProperty(entry.getKey().toString(),
-                    entry.getValue().powerId);
+                    entry.getValue().powerId + "," + entry.getValue().level + "," + entry.getValue().xp);
         }
         try (Writer writer = Files.newBufferedWriter(saveFile)) {
-            props.store(writer, "Random Powers: player uuid = power id");
+            props.store(writer, "Random Powers: player uuid = power id, level, xp");
         } catch (IOException e) {
             System.err.println("[random_powers] Could not save " + saveFile + ": " + e);
         }
@@ -725,6 +771,7 @@ public class RandomPowersMod implements ModInitializer {
 
     private void passiveTick(ServerPlayer player, Power power) {
         switch (power.id()) {
+            case "yandere" -> yanderePassive(player);
             case "ghost" -> {
                 grantFlight(player);
                 stripArmor(player);
@@ -1436,6 +1483,203 @@ public class RandomPowersMod implements ModInitializer {
         else p.sendSystemMessage(Component.literal("\u00a7c\u00a7lCursed Technique Reversal: Red!"));
     }
 
+    // ------------------------------------------------------------ power levels
+
+    private static int levelForXp(int xp) {
+        int level = 1;
+        for (int i = 0; i < LEVEL_XP.length; i++) {
+            if (xp >= LEVEL_XP[i]) level = i + 1;
+        }
+        return level;
+    }
+
+    private void gainXp(ServerPlayer p, int amount) {
+        State st = states.get(p.getUUID());
+        if (st == null) return;
+        int before = st.level;
+        st.xp += amount;
+        st.level = levelForXp(st.xp);
+        dirty = true;
+        if (st.level > before) {
+            p.sendSystemMessage(Component.literal("\u00a76\u00a7lLEVEL UP! \u00a7r\u00a7eYour power is now level "
+                    + st.level + " \u00a77(+1 heart, -10% cooldowns, stronger buffs at levels 3 and 5)"));
+            if (st.level == LEVEL_XP.length) {
+                MinecraftServer server = ((ServerLevel) p.level()).getServer();
+                server.getPlayerList().broadcastSystemMessage(Component.literal(
+                        "\u00a76\u00a7l" + p.getName().getString() + " \u00a7r\u00a7ehas reached MAX power level!"), false);
+            }
+        }
+    }
+
+    /** Dying costs you one level. */
+    private void loseLevel(ServerPlayer p) {
+        State st = states.get(p.getUUID());
+        if (st == null || st.level <= 1) return;
+        st.level--;
+        st.xp = LEVEL_XP[st.level - 1];
+        dirty = true;
+        p.sendSystemMessage(Component.literal("\u00a7c\u00a7lLEVEL LOST! \u00a7r\u00a77Dying drops your power to level " + st.level + "."));
+    }
+
+    /** Level bonuses: +1 heart, +0.5 attack and +3% speed per level above 1. */
+    private void applyLevel(ServerPlayer p, State st) {
+        int extra = st.level - 1;
+        setLevelMod(p, "level_health", Attributes.MAX_HEALTH, ADD, 2.0 * extra);
+        setLevelMod(p, "level_attack", Attributes.ATTACK_DAMAGE, ADD, 0.5 * extra);
+        setLevelMod(p, "level_speed", Attributes.MOVEMENT_SPEED, MULT, 0.03 * extra);
+    }
+
+    private void setLevelMod(ServerPlayer p, String key, Holder<Attribute> attribute,
+                             AttributeModifier.Operation op, double amount) {
+        AttributeInstance inst = p.getAttribute(attribute);
+        if (inst == null) return;
+        Identifier id = Identifier.fromNamespaceAndPath("random_powers", key);
+        AttributeModifier current = inst.getModifier(id);
+        if (current != null && current.amount() == amount) return;
+        if (current != null) inst.removeModifier(id);
+        if (amount != 0.0) inst.addTransientModifier(new AttributeModifier(id, amount, op));
+    }
+
+    /** Level 3: your always-on buffs go up one level. Level 5: two levels. */
+    private void applyLevelBoost(ServerPlayer p, Power power, State st) {
+        int bonus = st.level >= 5 ? 2 : (st.level >= 3 ? 1 : 0);
+        if (bonus == 0) return;
+        for (Holder<MobEffect> effect : power.buffs()) {
+            p.addEffect(new MobEffectInstance(effect, 20 * 15, power.buffAmp() + bonus, true, false));
+        }
+    }
+
+    /** Ability cooldown in milliseconds: 10% shorter for every level above 1. */
+    private long cooldownMillis(ServerPlayer p, int baseSeconds) {
+        State st = states.get(p.getUUID());
+        int level = st == null ? 1 : st.level;
+        double multiplier = 1.0 - 0.1 * (level - 1);
+        return Math.max(5L, Math.round(baseSeconds * multiplier)) * 1000L;
+    }
+
+    // ---------------------------------------------------------------- yandere
+
+    private ServerPlayer darlingOf(ServerPlayer yandere) {
+        UUID id = darlings.get(yandere.getUUID());
+        if (id == null) return null;
+        MinecraftServer server = ((ServerLevel) yandere.level()).getServer();
+        return server.getPlayerList().getPlayer(id);
+    }
+
+    private static ServerPlayer nearestPlayer(ServerPlayer p, MinecraftServer server, double radius) {
+        ServerPlayer best = null;
+        double bestDist = radius * radius;
+        for (ServerPlayer other : server.getPlayerList().getPlayers()) {
+            if (other == p || other.level() != p.level()) continue;
+            double d = other.distanceToSqr(p);
+            if (d <= bestDist) {
+                best = other;
+                bestDist = d;
+            }
+        }
+        return best;
+    }
+
+    /** Devotion: strong and fast near your Darling, weak and slow when they are far away. */
+    private void yanderePassive(ServerPlayer p) {
+        ServerPlayer darling = darlingOf(p);
+        if (darling == null || darling == p) return;
+        double dist = darling.level() == p.level() ? Math.sqrt(p.distanceToSqr(darling)) : Double.MAX_VALUE;
+        if (dist <= 20.0) {
+            fx(p, MobEffects.STRENGTH, 3, 1);
+            fx(p, MobEffects.SPEED, 3, 1);
+            fx(p, MobEffects.REGENERATION, 3, 0);
+            fx(darling, MobEffects.RESISTANCE, 3, 0);
+        } else if (dist > 40.0) {
+            fx(p, MobEffects.WEAKNESS, 3, 0);
+            fx(p, MobEffects.SLOWNESS, 3, 0);
+        }
+    }
+
+    /** /ability: the nearest player becomes your Darling. */
+    private void chooseDarling(ServerPlayer p, MinecraftServer server) {
+        ServerPlayer target = nearestPlayer(p, server, 40.0);
+        if (target == null) {
+            p.sendSystemMessage(Component.literal("\u00a77Nobody close enough to obsess over..."));
+            return;
+        }
+        darlings.put(p.getUUID(), target.getUUID());
+        fx(target, MobEffects.GLOWING, 10, 0);
+        fx(p, MobEffects.SPEED, 10, 2);
+        target.sendSystemMessage(Component.literal("\u00a74\u00a7oYou feel someone watching you..."));
+        p.sendSystemMessage(Component.literal("\u00a7d\u2665 \u00a7cYou fixated on \u00a7f"
+                + target.getName().getString() + "\u00a7c. They're yours now."));
+    }
+
+    /** /ability tether: appear right beside your Darling. */
+    private int useTether(CommandContext<CommandSourceStack> ctx) throws CommandSyntaxException {
+        ServerPlayer p = ctx.getSource().getPlayerOrException();
+        if (!powerIdOf(p).equals("yandere")) {
+            ctx.getSource().sendFailure(Component.literal("Only the Yandere can do that."));
+            return 0;
+        }
+        ServerPlayer darling = darlingOf(p);
+        if (darling == null || darling == p) {
+            ctx.getSource().sendFailure(Component.literal("You haven't chosen a Darling yet. Use /ability first."));
+            return 0;
+        }
+        long now = System.currentTimeMillis();
+        long ready = tetherNextUse.getOrDefault(p.getUUID(), 0L);
+        if (now < ready) {
+            long left = (ready - now + 999) / 1000;
+            ctx.getSource().sendFailure(Component.literal("Tether ready in " + left + " seconds."));
+            return 0;
+        }
+        tetherNextUse.put(p.getUUID(), now + cooldownMillis(p, 60));
+        p.teleportTo((ServerLevel) darling.level(), darling.getX() + 1.0, darling.getY(), darling.getZ(),
+                Set.of(), p.getYRot(), p.getXRot(), true);
+        fx(darling, MobEffects.SLOWNESS, 2, 2);
+        darling.sendSystemMessage(Component.literal("\u00a74\u00a7oSomeone is standing right behind you..."));
+        return 1;
+    }
+
+    /** Ultimate: Forever Mine. */
+    private void foreverMine(ServerPlayer p, MinecraftServer server) {
+        ServerPlayer target = darlingOf(p);
+        if (target == null || target == p) target = nearestPlayer(p, server, 40.0);
+        if (target == null) {
+            p.sendSystemMessage(Component.literal("\u00a77There is nobody to love..."));
+            return;
+        }
+        darlings.put(p.getUUID(), target.getUUID());
+        p.teleportTo((ServerLevel) target.level(), target.getX() + 1.0, target.getY(), target.getZ(),
+                Set.of(), p.getYRot(), p.getXRot(), true);
+        fx(target, MobEffects.SLOWNESS, 8, 6);
+        fx(target, MobEffects.BLINDNESS, 8, 0);
+        fx(target, MobEffects.GLOWING, 8, 0);
+        fx(target, MobEffects.WITHER, 8, 0);
+        target.sendSystemMessage(Component.literal("\u00a74\u00a7lYou can't move... you can't look away... Forever mine."));
+        for (LivingEntity e : nearby(p, 10.0)) {
+            if (e == target) continue;
+            fx(e, MobEffects.SLOWNESS, 6, 1);
+            fx(e, MobEffects.WEAKNESS, 6, 0);
+        }
+        fx(p, MobEffects.STRENGTH, 15, 4);
+        fx(p, MobEffects.SPEED, 15, 3);
+        fx(p, MobEffects.REGENERATION, 15, 2);
+        fx(p, MobEffects.RESISTANCE, 15, 1);
+    }
+
+    private void registerYandere() {
+        add("Yandere", "Obsessed and unstoppable when your Darling is near: Speed and Night Vision, plus a deadly devotion. Use /ability to choose your Darling and /ability tether to appear beside them.",
+                List.of(MobEffects.SPEED, MobEffects.NIGHT_VISION), 0,
+                "Your mind is not your own: you're too obsessed to eat or focus, and you suffer terribly when your Darling is far away.",
+                List.of(MobEffects.HUNGER, MobEffects.MINING_FATIGUE), 0);
+        body("yandere", "Slim, quick and dangerous.",
+                mod("speed", Attributes.MOVEMENT_SPEED, MULT, 0.15), mod("attack", Attributes.ATTACK_DAMAGE, ADD, 2),
+                mod("step", Attributes.STEP_HEIGHT, ADD, 0.5), mod("scale", Attributes.SCALE, MULT, -0.05));
+        passive("yandere", "Devotion: while your Darling is within 20 blocks you get Strength II, Speed II and Regeneration, and they get Resistance. Anyone who hurts your Darling is marked (Weakness, Slowness and Glowing for 10 seconds). If your Darling is 40+ blocks away you suffer withdrawal: Weakness and Slowness.");
+        ability("yandere", "Obsession: the nearest player within 40 blocks becomes your Darling. They glow for 10 seconds (you're watching them) and you get Speed III for 10 seconds. Use /ability tether to appear right beside your Darling (60 second cooldown, they are Slowed for 2 seconds in shock).",
+                30, (p, server) -> chooseDarling(p, server));
+        ultimate("yandere", "Forever Mine: you teleport to your Darling (or the nearest player), who is bound for 8 seconds (Slowness VII, Blindness, Glowing and Wither). You get Strength V, Speed IV, Regeneration III and Resistance II for 15 seconds, and everyone else within 10 blocks is Slowed and Weakened.",
+                300, (p, server) -> foreverMine(p, server));
+    }
+
     private int useRed(CommandContext<CommandSourceStack> ctx) throws CommandSyntaxException {
         ServerPlayer p = ctx.getSource().getPlayerOrException();
         if (!powerIdOf(p).equals("gojo")) {
@@ -1449,7 +1693,7 @@ public class RandomPowersMod implements ModInitializer {
             ctx.getSource().sendFailure(Component.literal("Red ready in " + left + " seconds."));
             return 0;
         }
-        redNextUse.put(p.getUUID(), now + 25 * 1000L);
+        redNextUse.put(p.getUUID(), now + cooldownMillis(p, 25));
         redBlast(p);
         return 1;
     }
