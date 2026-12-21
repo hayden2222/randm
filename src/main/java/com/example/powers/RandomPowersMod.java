@@ -1308,42 +1308,6 @@ public class RandomPowersMod implements ModInitializer {
         });
     }
 
-    /** Hollow Purple: blue and red orbs collide, then a purple beam tears forward. */
-    private void purpleFx(ServerPlayer p) {
-        ServerLevel level = (ServerLevel) p.level();
-        Vec3 origin = p.getEyePosition();
-        Vec3 look = p.getLookAngle();
-        Vec3 right = look.cross(new Vec3(0.0, 1.0, 0.0));
-        right = right.length() < 0.01 ? new Vec3(1.0, 0.0, 0.0) : right.normalize();
-        Vec3 side = right;
-        Vec3 orb = origin.add(look.scale(2.0));
-        sound(level, origin.x, origin.y, origin.z, SoundEvents.BEACON_ACTIVATE, 2.0F, 0.5F);
-        animate(30, tick -> {
-            if (tick < 12) {
-                double sep = 1.6 * (1.0 - tick / 12.0);
-                Vec3 blue = orb.add(side.scale(sep));
-                Vec3 red = orb.subtract(side.scale(sep));
-                burst(level, ParticleTypes.SOUL_FIRE_FLAME, blue.x, blue.y, blue.z, 4, 0.12, 0.02);
-                burst(level, ParticleTypes.FLAME, red.x, red.y, red.z, 4, 0.12, 0.02);
-                if (tick == 11) {
-                    burst(level, ParticleTypes.WITCH, orb.x, orb.y, orb.z, 40, 0.5, 0.3);
-                    sound(level, orb.x, orb.y, orb.z, SoundEvents.WARDEN_SONIC_BOOM, 2.0F, 0.8F);
-                    sound(level, orb.x, orb.y, orb.z, SoundEvents.ENDER_DRAGON_GROWL, 1.2F, 0.7F);
-                }
-            } else {
-                int s = tick - 12;
-                double from = s * 30.0 / 18.0;
-                double to = (s + 1) * 30.0 / 18.0;
-                for (double d = from; d < to; d += 0.75) {
-                    Vec3 c = origin.add(look.scale(1.0 + d));
-                    burst(level, ParticleTypes.WITCH, c.x, c.y, c.z, 6, 0.5, 0.02);
-                    burst(level, ParticleTypes.WITCH, c.x, c.y, c.z, 3, 0.4, 0.01);
-                    burst(level, ParticleTypes.PORTAL, c.x, c.y, c.z, 8, 0.6, 0.5);
-                }
-            }
-        });
-    }
-
     // ---- Sukuna
 
     /** Malevolent Shrine: a domain full of invisible slashes. */
@@ -3278,7 +3242,7 @@ public class RandomPowersMod implements ModInitializer {
         passive("gojo", "Infinity: arrows (and spectral arrows) can never hit you.");
         ability("gojo", "Blue: pulls everything within 14 blocks to you, hurts it (Instant Damage) and Slows it for 3 seconds. If it kills a player, that player respawns in the NETHER. Use /ability red for Red: fires a red orb up to 24 blocks forward that lifts the blocks around it into the air (they drop back after a few seconds) and blasts anything it touches. The orb hangs in the air for about 5 seconds: use Blue (/ability) while it is there and Blue and Red collide in a huge explosion that tears a big hole in the world (Red has its own cooldown).",
                 25, (p, server) -> blueBlast(p, server));
-        ultimate("gojo", "Hollow Purple: fire a beam up to 30 blocks where you are looking. Everything in it is ERASED: Instant Damage II, Wither II for 6 seconds, Slowness V, Weakness III, Blindness and Nausea for 8 seconds and Mining Fatigue III for 10 seconds. The strain leaves you drained (Slowness II and Weakness II for 6 seconds). The beam also tears a tunnel through the blocks in its path.",
+        ultimate("gojo", "Hollow Purple: hold still for about 3 seconds while Blue and Red circle each other and merge into a purple sphere. It then flies up to 48 blocks where you are looking and ERASES every block and everything in its path (Instant Damage II, Wither II for 6 seconds, Slowness V, Weakness III, Blindness and Nausea for 8 seconds and Mining Fatigue III for 10 seconds), ending in one huge blast. The strain leaves you drained (Slowness II and Weakness II for 6 seconds).",
                 600, (p, server) -> hollowPurple(p));
     }
 
@@ -4099,19 +4063,49 @@ public class RandomPowersMod implements ModInitializer {
         return 1;
     }
 
-    /** Hollow Purple: a beam that erases everything along your line of sight. */
-    private void hollowPurple(ServerPlayer p) {
-        Vec3 origin = p.getEyePosition();
-        Vec3 look = p.getLookAngle();
-        int hit = 0;
-        purpleFx(p);
-        carve((ServerLevel) p.level(), origin, look, 30.0, 2.5, 100.0F, false);
-        for (LivingEntity e : nearby(p, 30.0)) {
-            Vec3 v = e.getEyePosition().subtract(origin);
-            double along = v.dot(look);
-            if (along < 0.0 || along > 30.0) continue;
-            double off = v.subtract(look.scale(along)).length();
-            if (off > 3.5) continue;
+    // ---- Hollow Purple (the anime version): Blue and Red merge into a purple sphere that erases everything
+
+    private static final int PURPLE_CHARGE = 50;        // ticks of Blue and Red circling each other
+    private static final int PURPLE_FORM = 12;          // ticks the merged sphere hangs before it launches
+    private static final double PURPLE_RANGE = 48.0;    // how far the sphere flies
+    private static final double PURPLE_RADIUS = 3.5;    // how big the tunnel it erases is
+
+    /** A hollow sphere made of particles. */
+    private static void sphere(ServerLevel level, ParticleOptions type, Vec3 c, double radius, int points) {
+        double golden = Math.PI * (3.0 - Math.sqrt(5.0));
+        for (int i = 0; i < points; i++) {
+            double y = 1.0 - 2.0 * (i + 0.5) / points;
+            double r = Math.sqrt(Math.max(0.0, 1.0 - y * y));
+            double a = golden * i;
+            dot(level, type, c.x + Math.cos(a) * r * radius, c.y + y * radius, c.z + Math.sin(a) * r * radius);
+        }
+    }
+
+    /** Erases blocks in a sphere with no break sounds or particles (so a long tunnel doesn't lag everyone). */
+    private int eraseBlocks(ServerLevel level, Vec3 center, double radius) {
+        if (!WORLD_EFFECTS) return 0;
+        int r = (int) Math.ceil(radius);
+        BlockPos c = BlockPos.containing(center);
+        int count = 0;
+        for (int dx = -r; dx <= r; dx++) {
+            for (int dy = -r; dy <= r; dy++) {
+                for (int dz = -r; dz <= r; dz++) {
+                    if (dx * dx + dy * dy + dz * dz > radius * radius) continue;
+                    BlockPos bp = c.offset(dx, dy, dz);
+                    if (!canChange(level, bp, 100.0F)) continue;
+                    level.setBlock(bp, Blocks.AIR.defaultBlockState(), 3);
+                    if (++count >= 2500) return count;
+                }
+            }
+        }
+        return count;
+    }
+
+    /** Erases every living thing near the sphere, once each. Returns how many were hit. */
+    private int purpleErase(ServerPlayer p, ServerLevel level, Vec3 at, double radius, Set<UUID> hit) {
+        int n = 0;
+        for (LivingEntity e : livingNear(level, at, radius)) {
+            if (e == p || isFriend(p, e) || !hit.add(e.getUUID())) continue;
             e.addEffect(new MobEffectInstance(MobEffects.INSTANT_DAMAGE, 1, 1));
             fx(e, MobEffects.WITHER, 6, 1);
             fx(e, MobEffects.SLOWNESS, 8, 4);
@@ -4119,13 +4113,112 @@ public class RandomPowersMod implements ModInitializer {
             fx(e, MobEffects.BLINDNESS, 8, 0);
             fx(e, MobEffects.NAUSEA, 8, 0);
             fx(e, MobEffects.MINING_FATIGUE, 10, 2);
-            hit++;
+            n++;
         }
-        fx(p, MobEffects.SLOWNESS, 6, 1);
-        fx(p, MobEffects.WEAKNESS, 6, 1);
-        p.sendSystemMessage(Component.literal(hit == 0
-                ? "\u00a75Hollow Purple hit nothing."
-                : "\u00a75\u00a7lHollow Purple erased " + hit + (hit == 1 ? " target" : " targets") + "."));
+        return n;
+    }
+
+    /**
+     * Hollow Purple, like the anime: Blue and Red circle each other in front of Gojo, spiral together and merge
+     * into a purple sphere. The sphere launches where Gojo is looking and erases everything in its path.
+     */
+    private void hollowPurple(ServerPlayer p) {
+        ServerLevel level = (ServerLevel) p.level();
+        fx(p, MobEffects.SLOWNESS, 4, 4); // Gojo has to hold still while he gathers Blue and Red
+        level.getServer().getPlayerList().broadcastSystemMessage(Component.literal(
+                "\u00a75\u00a7lSecret Technique: Hollow Purple! \u00a7r\u00a77" + p.getName().getString()
+                        + " is combining Blue and Red..."), false);
+        sound(level, p.getX(), p.getY(), p.getZ(), SoundEvents.BEACON_ACTIVATE, 2.0F, 0.5F);
+
+        Set<UUID> hit = new HashSet<>();
+        Vec3[] dir = {p.getLookAngle().normalize()};
+        Vec3[] pos = {null};
+        double[] flown = {0.0};
+        int[] hits = {0};
+        boolean[] done = {false};
+        animate(PURPLE_CHARGE + PURPLE_FORM + 40, tick -> {
+            if (done[0]) return;
+            if (!p.isAlive() || p.isRemoved() || p.level() != level) {
+                done[0] = true;
+                return;
+            }
+            Vec3 look = p.getLookAngle().normalize();
+            if (tick < PURPLE_CHARGE) {
+                // Blue and Red circle each other faster and faster while they close in.
+                Vec3 right = look.cross(new Vec3(0.0, 1.0, 0.0));
+                right = right.length() < 0.01 ? new Vec3(1.0, 0.0, 0.0) : right.normalize();
+                Vec3 up = right.cross(look).normalize();
+                Vec3 center = p.getEyePosition().add(look.scale(3.5));
+                double t = tick / (double) PURPLE_CHARGE;
+                double sep = tick < 20 ? 2.4 : Math.max(0.15, 2.4 * (1.0 - (tick - 20) / 30.0));
+                double angle = tick * (0.25 + t * 0.6);
+                Vec3 off = right.scale(Math.cos(angle)).add(up.scale(Math.sin(angle))).scale(sep);
+                Vec3 blue = center.add(off);
+                Vec3 red = center.subtract(off);
+                double size = 0.35 + 0.55 * t;
+                sphere(level, ParticleTypes.SOUL_FIRE_FLAME, blue, size, 16);
+                burst(level, ParticleTypes.ELECTRIC_SPARK, blue.x, blue.y, blue.z, 3, size, 0.05);
+                sphere(level, ParticleTypes.FLAME, red, size, 16);
+                burst(level, ParticleTypes.CRIMSON_SPORE, red.x, red.y, red.z, 3, size, 0.05);
+                if (tick >= 20) line(level, ParticleTypes.WITCH, blue, red, 0.5);
+                if (tick % 6 == 0) {
+                    sound(level, center.x, center.y, center.z, SoundEvents.ILLUSIONER_CAST_SPELL, 1.0F, 0.5F + (float) t);
+                }
+                dir[0] = look;
+            } else if (tick < PURPLE_CHARGE + PURPLE_FORM) {
+                // They collide: a purple sphere swells in front of Gojo.
+                int s = tick - PURPLE_CHARGE;
+                Vec3 c = p.getEyePosition().add(look.scale(4.0));
+                if (s == 0) {
+                    burst(level, ParticleTypes.EXPLOSION, c.x, c.y, c.z, 6, 1.0, 0.0);
+                    burst(level, ParticleTypes.WITCH, c.x, c.y, c.z, 80, 1.5, 0.4);
+                    sound(level, c.x, c.y, c.z, SoundEvents.WARDEN_SONIC_BOOM, 2.0F, 0.8F);
+                    sound(level, c.x, c.y, c.z, SoundEvents.LIGHTNING_BOLT_THUNDER, 2.0F, 0.6F);
+                    sound(level, c.x, c.y, c.z, SoundEvents.ENDER_DRAGON_GROWL, 1.5F, 0.7F);
+                }
+                double r = 1.0 + 1.2 * (s / (double) PURPLE_FORM);
+                sphere(level, ParticleTypes.WITCH, c, r, 40);
+                sphere(level, ParticleTypes.SQUID_INK, c, r * 0.6, 20);
+                burst(level, ParticleTypes.PORTAL, c.x, c.y, c.z, 10, r, 0.4);
+                dir[0] = look;
+                pos[0] = c;
+            } else {
+                // Launched: it speeds up and erases everything it touches.
+                if (pos[0] == null) pos[0] = p.getEyePosition().add(dir[0].scale(4.0));
+                int fly = tick - PURPLE_CHARGE - PURPLE_FORM;
+                double remaining = Math.min(3.0, 0.8 + fly * 0.25);
+                while (remaining > 0.0 && flown[0] < PURPLE_RANGE) {
+                    double step = Math.min(1.0, remaining);
+                    pos[0] = pos[0].add(dir[0].scale(step));
+                    flown[0] += step;
+                    remaining -= step;
+                    eraseBlocks(level, pos[0], PURPLE_RADIUS);
+                    hits[0] += purpleErase(p, level, pos[0], PURPLE_RADIUS + 1.5, hit);
+                }
+                Vec3 c = pos[0];
+                sphere(level, ParticleTypes.WITCH, c, 2.6, 40);
+                sphere(level, ParticleTypes.SQUID_INK, c, 1.5, 24);
+                burst(level, ParticleTypes.PORTAL, c.x, c.y, c.z, 20, 2.0, 0.6);
+                line(level, ParticleTypes.WITCH, c.subtract(dir[0].scale(8.0)), c, 0.5);
+                if (fly % 4 == 0) sound(level, c.x, c.y, c.z, SoundEvents.ENDER_DRAGON_GROWL, 1.2F, 0.5F);
+                if (flown[0] >= PURPLE_RANGE) {
+                    // The end of the line: one last huge blast.
+                    done[0] = true;
+                    burst(level, ParticleTypes.EXPLOSION, c.x, c.y, c.z, 30, 4.0, 0.0);
+                    burst(level, ParticleTypes.WITCH, c.x, c.y, c.z, 150, 5.0, 0.5);
+                    sound(level, c.x, c.y, c.z, SoundEvents.WARDEN_SONIC_BOOM, 2.0F, 0.5F);
+                    sound(level, c.x, c.y, c.z, SoundEvents.LIGHTNING_BOLT_THUNDER, 2.0F, 0.6F);
+                    animate(14, t2 -> ring(level, ParticleTypes.WITCH, c.x, c.y, c.z, 14.0 * (t2 + 1) / 14.0, 60));
+                    eraseBlocks(level, c, 7.0);
+                    hits[0] += purpleErase(p, level, c, 12.0, hit);
+                    fx(p, MobEffects.SLOWNESS, 6, 1);
+                    fx(p, MobEffects.WEAKNESS, 6, 1);
+                    p.sendSystemMessage(Component.literal(hits[0] == 0
+                            ? "\u00a75Hollow Purple hit nothing."
+                            : "\u00a75\u00a7lHollow Purple erased " + hits[0] + (hits[0] == 1 ? " target" : " targets") + "."));
+                }
+            }
+        });
     }
 
     private static void pullToward(ServerLevel level, LivingEntity e, ServerPlayer p) {
