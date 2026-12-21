@@ -168,6 +168,7 @@ public class RandomPowersMod implements ModInitializer {
         registerNewPowers();
         registerGojo();
         registerYandere();
+        registerRarePowers();
         registerEffects();
 
         saveFile = FabricLoader.getInstance().getConfigDir().resolve("random_powers.properties");
@@ -249,8 +250,8 @@ public class RandomPowersMod implements ModInitializer {
         });
 
         // Reroll Power core: right-click it to reroll your power.
-        UseItemCallback.EVENT.register((player, world, hand) -> useRerollItem(player, hand));
-        UseBlockCallback.EVENT.register((player, world, hand, hit) -> useRerollItem(player, hand));
+        UseItemCallback.EVENT.register((player, world, hand) -> useSpecialItem(player, hand));
+        UseBlockCallback.EVENT.register((player, world, hand, hit) -> useSpecialItem(player, hand));
 
         // Keep the list of "hidden armor" entities (Ghosts) up to date.
         ServerTickEvents.START_SERVER_TICK.register(this::refreshHiddenArmor);
@@ -290,6 +291,11 @@ public class RandomPowersMod implements ModInitializer {
                     case "shadow" -> fx(target, MobEffects.BLINDNESS, 2, 0);
                     case "sandman" -> fx(target, MobEffects.BLINDNESS, 2, 0);
                     case "gravity" -> fx(target, MobEffects.LEVITATION, 1, 0);
+                    case "sukuna" -> {
+                        fx(target, MobEffects.WITHER, 3, 0);
+                        fx(target, MobEffects.SLOWNESS, 2, 0);
+                        if (random.nextInt(4) == 0) dismantle(sp, 4.0, 0);
+                    }
                     case "hunter" -> fx(sp, MobEffects.SPEED, 3, 1);
                     case "timelord" -> {
                         fx(target, MobEffects.SLOWNESS, 4, 1);
@@ -357,6 +363,14 @@ public class RandomPowersMod implements ModInitializer {
                     fx(sp, MobEffects.SPEED, 3, 3);
                     hurtFx(sp);
                 }
+                case "tsundere" -> {
+                    // Tsun-tsun: whoever hits you gets told off.
+                    if (source.getEntity() instanceof LivingEntity puncher && puncher != sp) {
+                        fx(puncher, MobEffects.WEAKNESS, 3, 1);
+                        fx(puncher, MobEffects.SLOWNESS, 3, 0);
+                        hurtFx(sp);
+                    }
+                }
                 default -> { }
             }
             return true;
@@ -387,6 +401,9 @@ public class RandomPowersMod implements ModInitializer {
                 giveItem(killer, randomLoot());
             } else if (id.equals("hunter")) {
                 killer.heal(4.0F);
+            } else if (id.equals("sukuna")) {
+                killer.heal(6.0F);
+                fx(killer, MobEffects.STRENGTH, 5, 2);
             }
         });
 
@@ -480,6 +497,13 @@ public class RandomPowersMod implements ModInitializer {
                                 .executes(ctx -> reroll(ctx, ctx.getSource().getPlayerOrException()))
                                 .then(Commands.argument("player", EntityArgument.player())
                                         .executes(ctx -> reroll(ctx, EntityArgument.getPlayer(ctx, "player")))))
+                        // /power give skip [player]  (operators): hands out an Ultimate Skip
+                        .then(Commands.literal("give")
+                                .requires(RandomPowersMod::isOp)
+                                .then(Commands.literal("skip")
+                                        .executes(ctx -> giveSkip(ctx, ctx.getSource().getPlayerOrException()))
+                                        .then(Commands.argument("player", EntityArgument.player())
+                                                .executes(ctx -> giveSkip(ctx, EntityArgument.getPlayer(ctx, "player"))))))
                         // /power set <player> <power>  (operators)
                         .then(Commands.literal("set")
                                 .requires(RandomPowersMod::isOp)
@@ -891,7 +915,7 @@ public class RandomPowersMod implements ModInitializer {
         switch (id) {
             case "fire_walker", "dragon" -> sound(level, m.x, m.y, m.z, SoundEvents.FIRECHARGE_USE, 0.5F, 1.2F);
             case "frost" -> sound(level, m.x, m.y, m.z, SoundEvents.GLASS_BREAK, 0.4F, 1.6F);
-            case "samurai", "ninja" -> sound(level, m.x, m.y, m.z, SoundEvents.PLAYER_ATTACK_SWEEP, 0.7F, 1.4F);
+            case "samurai", "ninja", "sukuna" -> sound(level, m.x, m.y, m.z, SoundEvents.PLAYER_ATTACK_SWEEP, 0.7F, 1.4F);
             default -> { }
         }
     }
@@ -909,7 +933,7 @@ public class RandomPowersMod implements ModInitializer {
         Vec3 m = mid(victim);
         burst(level, t == null ? ParticleTypes.POOF : t.accent(), m.x, m.y, m.z, 14, 0.4, 0.08);
         switch (id) {
-            case "wolverine", "vampire", "necromancer", "hunter" -> {
+            case "wolverine", "vampire", "necromancer", "hunter", "sukuna" -> {
                 burst(level, ParticleTypes.HEART, killer.getX(), killer.getY() + 1.8, killer.getZ(), 5, 0.4, 0.0);
                 sound(level, killer.getX(), killer.getY(), killer.getZ(), SoundEvents.AMETHYST_BLOCK_RESONATE, 0.8F, 1.3F);
             }
@@ -969,7 +993,7 @@ public class RandomPowersMod implements ModInitializer {
 
     /** Join / reroll popup: a swirl of power plus a fanfare only the player hears. */
     private void titleFx(ServerPlayer player, Power power, boolean returning) {
-        boolean special = power.id().equals("dragon") || power.id().equals("timelord");
+        boolean special = isRare(power.id());
         Theme t = themeOf(power.id());
         ServerLevel level = (ServerLevel) player.level();
         if (special) {
@@ -1127,6 +1151,29 @@ public class RandomPowersMod implements ModInitializer {
         });
     }
 
+    // ---- Sukuna
+
+    /** Malevolent Shrine: a domain full of invisible slashes. */
+    private void shrineFx(ServerPlayer p) {
+        ServerLevel level = (ServerLevel) p.level();
+        sound(level, p.getX(), p.getY(), p.getZ(), SoundEvents.WARDEN_SONIC_BOOM, 1.5F, 0.6F);
+        sound(level, p.getX(), p.getY(), p.getZ(), SoundEvents.WITHER_SPAWN, 1.2F, 0.7F);
+        animate(30, tick -> {
+            double cx = p.getX();
+            double cy = p.getY();
+            double cz = p.getZ();
+            if (tick % 5 == 0) ring(level, ParticleTypes.FLAME, cx, cy + 0.2, cz, 20.0, 80);
+            for (int i = 0; i < 14; i++) {
+                double a = random.nextDouble() * TAU;
+                double r = random.nextDouble() * 20.0;
+                double y = cy + 0.5 + random.nextDouble() * 2.5;
+                dot(level, ParticleTypes.SWEEP_ATTACK, cx + Math.cos(a) * r, y, cz + Math.sin(a) * r);
+                dot(level, ParticleTypes.CRIT, cx + Math.cos(a) * r, y, cz + Math.sin(a) * r);
+            }
+            if (tick % 6 == 0) sound(level, cx, cy, cz, SoundEvents.PLAYER_ATTACK_SWEEP, 1.0F, 0.5F + random.nextFloat() * 0.4F);
+        });
+    }
+
     // ---- Yandere
 
     private void heartsAround(ServerPlayer target) {
@@ -1213,6 +1260,8 @@ public class RandomPowersMod implements ModInitializer {
         theme("timelord",    ParticleTypes.REVERSE_PORTAL,  ParticleTypes.END_ROD,          SoundEvents.BEACON_DEACTIVATE,      1.5F, SoundEvents.BEACON_ACTIVATE);
         theme("gojo",        ParticleTypes.ELECTRIC_SPARK,  ParticleTypes.SOUL_FIRE_FLAME,  SoundEvents.ILLUSIONER_CAST_SPELL,  1.2F, SoundEvents.WARDEN_SONIC_BOOM);
         theme("yandere",     ParticleTypes.HEART,           ParticleTypes.CRIMSON_SPORE,    SoundEvents.VEX_CHARGE,             1.2F, SoundEvents.GHAST_SCREAM);
+        theme("tsundere",    ParticleTypes.ANGRY_VILLAGER,  ParticleTypes.HEART,            SoundEvents.PLAYER_ATTACK_KNOCKBACK, 1.4F, SoundEvents.UI_TOAST_CHALLENGE_COMPLETE);
+        theme("sukuna",      ParticleTypes.SWEEP_ATTACK,    ParticleTypes.DAMAGE_INDICATOR, SoundEvents.PLAYER_ATTACK_SWEEP,    0.6F, SoundEvents.WITHER_SPAWN);
     }
 
     // ------------------------------------------------------------ ghost armor
@@ -1274,15 +1323,29 @@ public class RandomPowersMod implements ModInitializer {
 
     // ----------------------------------------------------------- power logic
 
+    /** Rare rolls (id and percent chance). They are never part of the normal pool. */
+    private static final String[] RARE_IDS = {"dragon", "timelord", "sukuna", "tsundere"};
+    private static final int[] RARE_CHANCE = {3, 2, 2, 3};
+
+    private static boolean isRare(String id) {
+        for (String rare : RARE_IDS) {
+            if (rare.equals(id)) return true;
+        }
+        return false;
+    }
+
     private Power randomPower(String exceptId) {
-        // Dragon (3%) and Timelord (2%) are SPECIAL rare rolls. They are never part of the normal pool.
         int roll = random.nextInt(100);
-        Power dragon = powers.get("dragon");
-        Power timelord = powers.get("timelord");
-        if (dragon != null && !"dragon".equals(exceptId) && roll < 3) return dragon;
-        if (timelord != null && !"timelord".equals(exceptId) && roll >= 3 && roll < 5) return timelord;
+        int edge = 0;
+        for (int i = 0; i < RARE_IDS.length; i++) {
+            edge += RARE_CHANCE[i];
+            if (roll >= edge) continue;
+            Power rare = powers.get(RARE_IDS[i]);
+            if (rare != null && !RARE_IDS[i].equals(exceptId)) return rare;
+            break;
+        }
         List<Power> all = new ArrayList<>(powers.values());
-        all.removeIf(p -> p.id().equals("dragon") || p.id().equals("timelord"));
+        all.removeIf(p -> isRare(p.id()));
         if (exceptId != null && all.size() > 1) all.removeIf(p -> p.id().equals(exceptId));
         return all.get(random.nextInt(all.size()));
     }
@@ -1405,6 +1468,19 @@ public class RandomPowersMod implements ModInitializer {
         ambientFx(player, power);
         switch (power.id()) {
             case "yandere" -> yanderePassive(player);
+            case "tsundere" -> {
+                // Dere-dere: hurt players close to you get quietly healed.
+                for (LivingEntity e : nearby(player, 8.0)) {
+                    if (e instanceof ServerPlayer ally && ally.getHealth() < ally.getMaxHealth() / 2.0F) {
+                        fx(ally, MobEffects.REGENERATION, 3, 0);
+                        heartsAround(ally);
+                        if (random.nextInt(6) == 0) {
+                            ally.sendSystemMessage(Component.literal("\u00a7d" + player.getName().getString()
+                                    + " \u00a77mutters: \u00a7o\"I-it's not like I'm healing you or anything, baka!\""));
+                        }
+                    }
+                }
+            }
             case "ghost" -> {
                 grantFlight(player);
                 stripArmor(player);
@@ -2463,11 +2539,101 @@ public class RandomPowersMod implements ModInitializer {
         return base.above();
     }
 
+    // ------------------------------------------------------- rare: Tsundere & Sukuna
+
+    /** Sukuna's slashes: hurts and slows everything around you. */
+    private void dismantle(ServerPlayer p, double radius, int amp) {
+        ServerLevel level = (ServerLevel) p.level();
+        sound(level, p.getX(), p.getY(), p.getZ(), SoundEvents.PLAYER_ATTACK_SWEEP, 1.0F, 0.6F);
+        for (LivingEntity e : nearby(p, radius)) {
+            if (e.distanceToSqr(p) > radius * radius) continue;
+            e.addEffect(new MobEffectInstance(MobEffects.INSTANT_DAMAGE, 1, amp));
+            fx(e, MobEffects.SLOWNESS, 4, 1);
+            Vec3 m = mid(e);
+            burst(level, ParticleTypes.SWEEP_ATTACK, m.x, m.y, m.z, 3, 0.4, 0.0);
+            burst(level, ParticleTypes.CRIT, m.x, m.y, m.z, 10, 0.4, 0.2);
+        }
+    }
+
+    private void registerRarePowers() {
+        // Rare rolls: Tsundere 3%, Sukuna 2% (see RARE_IDS). Operators can also /power set <player> tsundere|sukuna.
+
+        // ========================================================= TSUNDERE
+        add("Tsundere", "SPECIAL: Hot-headed and fast. You hit hard, anyone who hits you gets told off, and you secretly heal hurt players near you (not that you care).",
+                List.of(MobEffects.STRENGTH, MobEffects.SPEED), 0,
+                "Too proud to eat properly: you're always a bit hungry.", List.of(MobEffects.HUNGER), 0);
+        body("tsundere", "Small, quick and quick-tempered.",
+                mod("scale", Attributes.SCALE, MULT, -0.05), mod("speed", Attributes.MOVEMENT_SPEED, MULT, 0.12),
+                mod("attack", Attributes.ATTACK_DAMAGE, ADD, 2), mod("attack_speed", Attributes.ATTACK_SPEED, ADD, 1.0));
+        passive("tsundere", "Tsun-Tsun: whoever hurts you gets Weakness II and Slowness for 3 seconds. Dere-Dere: players within 8 blocks who are below half health secretly get Regeneration.");
+        ability("tsundere", "B-BAKA!: everything within 6 blocks is shoved 5 blocks away and gets Weakness II and Slowness II for 6 seconds, and you get Strength III and Absorption II for 8 seconds.", 30, (p, server) -> {
+            ServerLevel level = (ServerLevel) p.level();
+            for (LivingEntity e : nearby(p, 6.0)) {
+                pushAway(level, e, p, 5.0);
+                fx(e, MobEffects.WEAKNESS, 6, 1);
+                fx(e, MobEffects.SLOWNESS, 6, 1);
+            }
+            fx(p, MobEffects.STRENGTH, 8, 2);
+            fx(p, MobEffects.ABSORPTION, 8, 1);
+            p.sendSystemMessage(Component.literal("\u00a7d\u00a7lB-BAKA! \u00a7r\u00a77Stay away from me!"));
+        });
+        ultimate("tsundere", "It's Not Like I Like You!: every player within 12 blocks is healed 5 hearts and gets Regeneration III and Resistance II for 10 seconds, while every mob within 12 blocks takes Instant Damage II and gets Weakness III and Slowness III for 8 seconds. You get Strength IV, Speed III, Resistance II and Regeneration II for 15 seconds.", 300, (p, server) -> {
+            for (LivingEntity e : nearby(p, 12.0)) {
+                if (e instanceof ServerPlayer ally) {
+                    ally.heal(10.0F);
+                    fx(ally, MobEffects.REGENERATION, 10, 2);
+                    fx(ally, MobEffects.RESISTANCE, 10, 1);
+                    ally.sendSystemMessage(Component.literal("\u00a7d" + p.getName().getString()
+                            + " \u00a77healed you. \u00a7o\"D-don't get the wrong idea!\""));
+                } else {
+                    e.addEffect(new MobEffectInstance(MobEffects.INSTANT_DAMAGE, 1, 1));
+                    fx(e, MobEffects.WEAKNESS, 8, 2);
+                    fx(e, MobEffects.SLOWNESS, 8, 2);
+                }
+            }
+            fx(p, MobEffects.STRENGTH, 15, 3);
+            fx(p, MobEffects.SPEED, 15, 2);
+            fx(p, MobEffects.RESISTANCE, 15, 1);
+            fx(p, MobEffects.REGENERATION, 15, 1);
+        });
+
+        // ============================================================ SUKUNA
+        add("Sukuna", "SPECIAL: The King of Curses. Brutally strong, tough and fast, with night-eyed menace. Every hit rends your target, and kills heal you.",
+                List.of(MobEffects.STRENGTH, MobEffects.SPEED, MobEffects.RESISTANCE), 1,
+                "Mortal chores are beneath you: you're always hungry and you can't be bothered to mine.",
+                List.of(MobEffects.HUNGER, MobEffects.MINING_FATIGUE), 0);
+        body("sukuna", "Towering and monstrous: huge reach, hard-hitting and sturdy.",
+                mod("scale", Attributes.SCALE, MULT, 0.15), mod("health", Attributes.MAX_HEALTH, ADD, 8),
+                mod("attack", Attributes.ATTACK_DAMAGE, ADD, 4), mod("attack_speed", Attributes.ATTACK_SPEED, ADD, 1.0),
+                mod("reach", Attributes.ENTITY_INTERACTION_RANGE, ADD, 1.0), mod("speed", Attributes.MOVEMENT_SPEED, MULT, 0.1));
+        passive("sukuna", "Cleave: your hits Wither targets for 3 seconds and Slow them. Dismantle: 25% of your hits also slash everything within 4 blocks (Instant Damage and Slowness II). Every kill heals you 3 hearts and gives Strength III for 5 seconds.");
+        ability("sukuna", "Dismantle: invisible slashes cut everything within 10 blocks (Instant Damage and Slowness II for 4 seconds), and you get Speed III and Strength III for 6 seconds.", 25, (p, server) -> {
+            dismantle(p, 10.0, 0);
+            fx(p, MobEffects.SPEED, 6, 2);
+            fx(p, MobEffects.STRENGTH, 6, 2);
+        });
+        ultimate("sukuna", "Malevolent Shrine: your domain opens. Everything within 20 blocks is shredded: Instant Damage II, Wither III for 6 seconds, Slowness IV, Weakness III and Mining Fatigue III for 8 seconds. You get Strength V, Speed IV, Resistance III and Regeneration III for 15 seconds.", 600, (p, server) -> {
+            shrineFx(p);
+            for (LivingEntity e : nearby(p, 20.0)) {
+                if (e.distanceToSqr(p) > 20.0 * 20.0) continue;
+                e.addEffect(new MobEffectInstance(MobEffects.INSTANT_DAMAGE, 1, 1));
+                fx(e, MobEffects.WITHER, 6, 2);
+                fx(e, MobEffects.SLOWNESS, 8, 3);
+                fx(e, MobEffects.WEAKNESS, 8, 2);
+                fx(e, MobEffects.MINING_FATIGUE, 8, 2);
+            }
+            fx(p, MobEffects.STRENGTH, 15, 4);
+            fx(p, MobEffects.SPEED, 15, 3);
+            fx(p, MobEffects.RESISTANCE, 15, 2);
+            fx(p, MobEffects.REGENERATION, 15, 2);
+        });
+    }
+
     // ------------------------------------------------- screen popup + reroll core
 
     /** Big title in the middle of the screen showing which power you have. */
     private void showTitle(ServerPlayer player, Power power, boolean returning) {
-        boolean special = power.id().equals("dragon") || power.id().equals("timelord");
+        boolean special = isRare(power.id());
         String color = special ? "\u00a7b\u00a7l" : "\u00a76\u00a7l";
         String sub;
         if (returning) sub = "\u00a7eYour power";
@@ -2500,6 +2666,65 @@ public class RandomPowersMod implements ModInitializer {
                 "\u00a7e" + sp.getName().getString() + " \u00a77cracked a \u00a76Reroll Power \u00a77core and became \u00a76"
                         + power.name()), false);
         return InteractionResult.SUCCESS;
+    }
+
+    // ------------------------------------------------------- Ultimate Skip item
+
+    /** The Ultimate Skip is a nether star with a hidden marker. Right-click it to reset your ultimate cooldown. */
+    private static ItemStack makeSkipItem() {
+        ItemStack stack = new ItemStack(Items.NETHER_STAR);
+        net.minecraft.nbt.CompoundTag tag = new net.minecraft.nbt.CompoundTag();
+        tag.putBoolean("skip_ult", true);
+        stack.set(net.minecraft.core.component.DataComponents.CUSTOM_DATA,
+                net.minecraft.world.item.component.CustomData.of(tag));
+        stack.set(net.minecraft.core.component.DataComponents.CUSTOM_NAME,
+                Component.literal("\u00a7c\u00a7lUltimate Skip \u00a77(right-click)"));
+        return stack;
+    }
+
+    private static boolean isSkipItem(ItemStack stack) {
+        if (!stack.is(Items.NETHER_STAR)) return false;
+        net.minecraft.world.item.component.CustomData data =
+                stack.get(net.minecraft.core.component.DataComponents.CUSTOM_DATA);
+        return data != null && data.copyTag().contains("skip_ult");
+    }
+
+    private InteractionResult useSpecialItem(net.minecraft.world.entity.player.Player player,
+                                             net.minecraft.world.InteractionHand hand) {
+        InteractionResult result = useRerollItem(player, hand);
+        if (result != InteractionResult.PASS) return result;
+        return useSkipItem(player, hand);
+    }
+
+    private InteractionResult useSkipItem(net.minecraft.world.entity.player.Player player,
+                                          net.minecraft.world.InteractionHand hand) {
+        if (!(player instanceof ServerPlayer sp)) return InteractionResult.PASS;
+        ItemStack stack = sp.getItemInHand(hand);
+        if (!isSkipItem(stack)) return InteractionResult.PASS;
+        if (!ultimates.containsKey(powerIdOf(sp))) {
+            sp.sendSystemMessage(Component.literal("\u00a77Your power has no ultimate to skip."));
+            denyFx(sp);
+            return InteractionResult.FAIL;
+        }
+        long ready = ultNextUse.getOrDefault(sp.getUUID(), 0L);
+        if (System.currentTimeMillis() >= ready) {
+            sp.sendSystemMessage(Component.literal("\u00a77Your ultimate is already ready, the item was not used."));
+            denyFx(sp);
+            return InteractionResult.FAIL;
+        }
+        ultNextUse.remove(sp.getUUID());
+        stack.shrink(1);
+        readyFx(sp, true);
+        crackFx(sp);
+        sp.sendSystemMessage(Component.literal("\u00a7c\u00a7lULTIMATE SKIPPED! \u00a7r\u00a77/ultimate is ready right now."));
+        return InteractionResult.SUCCESS;
+    }
+
+    private int giveSkip(CommandContext<CommandSourceStack> ctx, ServerPlayer target) {
+        giveItem(target, makeSkipItem());
+        ctx.getSource().sendSuccess(() -> Component.literal(
+                "Gave " + target.getName().getString() + " an Ultimate Skip"), true);
+        return 1;
     }
 
     // ------------------------------------------------------------ special moves
@@ -2578,6 +2803,18 @@ public class RandomPowersMod implements ModInitializer {
     }
 
     private void onNewPower(ServerPlayer player, Power power, MinecraftServer server) {
+        if (power.id().equals("sukuna")) {
+            server.getPlayerList().broadcastSystemMessage(Component.literal(
+                    "\u00a74\u00a7lTHE KING OF CURSES HAS RISEN! \u00a7r\u00a7c" + player.getName().getString()
+                            + " \u00a74is now Sukuna!"), false);
+            return;
+        }
+        if (power.id().equals("tsundere")) {
+            server.getPlayerList().broadcastSystemMessage(Component.literal(
+                    "\u00a7d\u00a7lA TSUNDERE APPEARS! \u00a7r\u00a75" + player.getName().getString()
+                            + " \u00a7dis now a Tsundere... (not that anyone asked!)"), false);
+            return;
+        }
         if (power.id().equals("timelord")) {
             history.remove(player.getUUID());
             server.getPlayerList().broadcastSystemMessage(Component.literal(
