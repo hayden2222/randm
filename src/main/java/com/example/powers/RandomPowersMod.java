@@ -1675,7 +1675,8 @@ public class RandomPowersMod implements ModInitializer {
             fx(p, MobEffects.REGENERATION, 15, 1);
         });
 
-        ability("fire_walker", "Flame Burst: sets everything within 6 blocks on fire.", 30, (p, server) -> {
+        ability("fire_walker", "Flame Burst: sets everything within 6 blocks on fire. The ground within 6 blocks catches fire.", 30, (p, server) -> {
+            igniteGround((ServerLevel) p.level(), p.position(), 6.0, 30);
             for (LivingEntity e : nearby(p, 6.0)) e.igniteForSeconds(6.0F);
         });
 
@@ -1726,7 +1727,8 @@ public class RandomPowersMod implements ModInitializer {
             fx(p, MobEffects.SLOWNESS, 8, 4);
         });
 
-        ability("plant", "Bloom: Regeneration IV and Saturation for 10 seconds.", 30, (p, server) -> {
+        ability("plant", "Bloom: Regeneration IV and Saturation for 10 seconds. Dirt within 8 blocks turns to grass and flowers bloom.", 30, (p, server) -> {
+            growArea((ServerLevel) p.level(), p.position(), 8.0);
             fx(p, MobEffects.REGENERATION, 10, 3);
             fx(p, MobEffects.SATURATION, 10, 0);
         });
@@ -1817,7 +1819,8 @@ public class RandomPowersMod implements ModInitializer {
             p.sendSystemMessage(Component.literal("\u00a7dWild Card! \u00a77Three random effects!"));
         });
 
-        ability("dragon", "Dragon's Breath: sets everything within 8 blocks on fire and Weakens and Slows them, and you get Strength IV for 8 seconds.", 40, (p, server) -> {
+        ability("dragon", "Dragon's Breath: sets everything within 8 blocks on fire and Weakens and Slows them, and you get Strength IV for 8 seconds. The ground within 8 blocks catches fire.", 40, (p, server) -> {
+            igniteGround((ServerLevel) p.level(), p.position(), 8.0, 30);
             for (LivingEntity e : nearby(p, 8.0)) {
                 e.igniteForSeconds(8.0F);
                 fx(e, MobEffects.WEAKNESS, 8, 0);
@@ -1858,7 +1861,8 @@ public class RandomPowersMod implements ModInitializer {
                 mod("scale", Attributes.SCALE, MULT, 0.1), mod("health", Attributes.MAX_HEALTH, ADD, 4),
                 mod("armor", Attributes.ARMOR, ADD, 2), mod("kb", Attributes.KNOCKBACK_RESISTANCE, ADD, 0.2));
         passive("frost", "Cold Aura: everything within 4 blocks is slowed, and your hits freeze targets (Slowness III and Mining Fatigue for 3 seconds).");
-        ability("frost", "Blizzard: everything within 8 blocks gets Slowness V, Mining Fatigue III and Blindness for 5 seconds, and you get Resistance III and Speed II for 8 seconds.", 30, (p, server) -> {
+        ability("frost", "Blizzard: everything within 8 blocks gets Slowness V, Mining Fatigue III and Blindness for 5 seconds, and you get Resistance III and Speed II for 8 seconds. The ground within 8 blocks gets covered in snow and water turns to ice.", 30, (p, server) -> {
+            freezeArea((ServerLevel) p.level(), p.position(), 8.0);
             for (LivingEntity e : nearby(p, 8.0)) {
                 fx(e, MobEffects.SLOWNESS, 5, 4);
                 fx(e, MobEffects.MINING_FATIGUE, 5, 2);
@@ -1867,7 +1871,8 @@ public class RandomPowersMod implements ModInitializer {
             fx(p, MobEffects.RESISTANCE, 8, 2);
             fx(p, MobEffects.SPEED, 8, 1);
         });
-        ultimate("frost", "Absolute Zero: everything within 15 blocks is frozen solid (Slowness VII, Weakness II and Mining Fatigue III) for 8 seconds, and you get Resistance IV, Regeneration II and Speed III for 12 seconds.", 300, (p, server) -> {
+        ultimate("frost", "Absolute Zero: everything within 15 blocks is frozen solid (Slowness VII, Weakness II and Mining Fatigue III) for 8 seconds, and you get Resistance IV, Regeneration II and Speed III for 12 seconds. Water within 15 blocks freezes and the ground is covered in snow.", 300, (p, server) -> {
+            freezeArea((ServerLevel) p.level(), p.position(), 15.0);
             for (LivingEntity e : nearby(p, 15.0)) {
                 fx(e, MobEffects.SLOWNESS, 8, 6);
                 fx(e, MobEffects.WEAKNESS, 8, 1);
@@ -1886,7 +1891,10 @@ public class RandomPowersMod implements ModInitializer {
                 mod("speed", Attributes.MOVEMENT_SPEED, MULT, 0.15), mod("jump", Attributes.JUMP_STRENGTH, MULT, 0.2),
                 mod("fall", Attributes.SAFE_FALL_DISTANCE, ADD, 10));
         passive("stormcaller", "Static Shock: when you take damage there's a 25% chance everything within 4 blocks is Slowed and Weakened. In the rain you get Strength II and Speed III.");
-        ability("stormcaller", "Gust: everything within 10 blocks is thrown into the air (Levitation for 2 seconds) and Slowed for 5 seconds, and you get Speed III and Slow Falling for 8 seconds.", 30, (p, server) -> {
+        ability("stormcaller", "Gust: everything within 10 blocks is thrown into the air (Levitation for 2 seconds) and Slowed for 5 seconds, and you get Speed III and Slow Falling for 8 seconds. Lightning strikes up to 2 things near you.", 30, (p, server) -> {
+            List<LivingEntity> bolts = new ArrayList<>(nearby(p, 10.0));
+            Collections.shuffle(bolts, random);
+            for (int i = 0; i < Math.min(2, bolts.size()); i++) strike((ServerLevel) p.level(), bolts.get(i).position());
             for (LivingEntity e : nearby(p, 10.0)) {
                 fx(e, MobEffects.LEVITATION, 2, 0);
                 fx(e, MobEffects.SLOWNESS, 5, 1);
@@ -1894,7 +1902,10 @@ public class RandomPowersMod implements ModInitializer {
             fx(p, MobEffects.SPEED, 8, 2);
             fx(p, MobEffects.SLOW_FALLING, 8, 0);
         });
-        ultimate("stormcaller", "Tempest: everything within 15 blocks is lifted (Levitation for 3 seconds), Blinded and Weakened II for 6 seconds, and you get Speed IV, Strength III, Resistance II and Slow Falling for 15 seconds.", 300, (p, server) -> {
+        ultimate("stormcaller", "Tempest: everything within 15 blocks is lifted (Levitation for 3 seconds), Blinded and Weakened II for 6 seconds, and you get Speed IV, Strength III, Resistance II and Slow Falling for 15 seconds. Lightning strikes up to 6 things within 15 blocks.", 300, (p, server) -> {
+            List<LivingEntity> bolts = new ArrayList<>(nearby(p, 15.0));
+            Collections.shuffle(bolts, random);
+            for (int i = 0; i < Math.min(6, bolts.size()); i++) strike((ServerLevel) p.level(), bolts.get(i).position());
             for (LivingEntity e : nearby(p, 15.0)) {
                 fx(e, MobEffects.LEVITATION, 3, 0);
                 fx(e, MobEffects.BLINDNESS, 6, 0);
@@ -2038,7 +2049,8 @@ public class RandomPowersMod implements ModInitializer {
                 mod("speed", Attributes.MOVEMENT_SPEED, MULT, 0.1), mod("step", Attributes.STEP_HEIGHT, ADD, 0.5),
                 mod("health", Attributes.MAX_HEALTH, ADD, 2));
         passive("sandman", "Sand in the Eyes: your hits Blind targets for 2 seconds. Water turns you to mud (Weakness II and Slowness II).");
-        ability("sandman", "Sandstorm: everything within 10 blocks is Blinded and Slowed III for 5 seconds, and you get Speed IV and Resistance for 6 seconds.", 30, (p, server) -> {
+        ability("sandman", "Sandstorm: everything within 10 blocks is Blinded and Slowed III for 5 seconds, and you get Speed IV and Resistance for 6 seconds. Natural dirt and stone within 8 blocks of the surface turns to sand.", 30, (p, server) -> {
+            desertify((ServerLevel) p.level(), p.position(), 8.0);
             for (LivingEntity e : nearby(p, 10.0)) {
                 fx(e, MobEffects.BLINDNESS, 5, 0);
                 fx(e, MobEffects.SLOWNESS, 5, 2);
@@ -2046,7 +2058,8 @@ public class RandomPowersMod implements ModInitializer {
             fx(p, MobEffects.SPEED, 6, 3);
             fx(p, MobEffects.RESISTANCE, 6, 0);
         });
-        ultimate("sandman", "Desert Collapse: everything within 15 blocks is Blinded, Slowed IV, Weakened and Mining Fatigued for 8 seconds, and you get Speed III, Resistance III and Strength II for 15 seconds.", 300, (p, server) -> {
+        ultimate("sandman", "Desert Collapse: everything within 15 blocks is Blinded, Slowed IV, Weakened and Mining Fatigued for 8 seconds, and you get Speed III, Resistance III and Strength II for 15 seconds. Natural dirt and stone within 15 blocks of the surface turns to sand.", 300, (p, server) -> {
+            desertify((ServerLevel) p.level(), p.position(), 15.0);
             for (LivingEntity e : nearby(p, 15.0)) {
                 fx(e, MobEffects.BLINDNESS, 8, 0);
                 fx(e, MobEffects.SLOWNESS, 8, 3);
@@ -2154,9 +2167,9 @@ public class RandomPowersMod implements ModInitializer {
                 mod("scale", Attributes.SCALE, MULT, 0.1), mod("speed", Attributes.MOVEMENT_SPEED, MULT, 0.15),
                 mod("reach", Attributes.ENTITY_INTERACTION_RANGE, ADD, 1.5), mod("health", Attributes.MAX_HEALTH, ADD, 4));
         passive("gojo", "Infinity: arrows (and spectral arrows) can never hit you.");
-        ability("gojo", "Blue: pulls everything within 14 blocks to you, hurts it (Instant Damage) and Slows it for 3 seconds. If it kills a player, that player respawns in the NETHER. Use /ability red for Red: blasts everything within 12 blocks 10 blocks away from you, hurts it and Weakens it for 5 seconds (Red has its own cooldown).",
+        ability("gojo", "Blue: pulls everything within 14 blocks to you, hurts it (Instant Damage) and Slows it for 3 seconds. If it kills a player, that player respawns in the NETHER. Use /ability red for Red: blasts everything within 12 blocks 10 blocks away from you, hurts it and Weakens it for 5 seconds (Red has its own cooldown). Red also blasts a crater in the blocks 5 blocks ahead of you.",
                 25, (p, server) -> blueBlast(p, server));
-        ultimate("gojo", "Hollow Purple: fire a beam up to 30 blocks where you are looking. Everything in it is ERASED: Instant Damage II, Wither II for 6 seconds, Slowness V, Weakness III, Blindness and Nausea for 8 seconds and Mining Fatigue III for 10 seconds. The strain leaves you drained (Slowness II and Weakness II for 6 seconds).",
+        ultimate("gojo", "Hollow Purple: fire a beam up to 30 blocks where you are looking. Everything in it is ERASED: Instant Damage II, Wither II for 6 seconds, Slowness V, Weakness III, Blindness and Nausea for 8 seconds and Mining Fatigue III for 10 seconds. The strain leaves you drained (Slowness II and Weakness II for 6 seconds). The beam also tears a tunnel through the blocks in its path.",
                 600, (p, server) -> hollowPurple(p));
     }
 
@@ -2183,6 +2196,8 @@ public class RandomPowersMod implements ModInitializer {
         ServerLevel level = (ServerLevel) p.level();
         int count = 0;
         redFx(p);
+        // Red also blasts a crater in the blocks ahead of you.
+        blastBlocks(level, p.getEyePosition().add(p.getLookAngle().scale(5.0)), 4.0, 10.0F, true, Integer.MIN_VALUE);
         for (LivingEntity e : nearby(p, 12.0)) {
             if (e.distanceToSqr(p) > 12.0 * 12.0) continue;
             pushAway(level, e, p, 10.0);
@@ -2425,6 +2440,7 @@ public class RandomPowersMod implements ModInitializer {
         Vec3 look = p.getLookAngle();
         int hit = 0;
         purpleFx(p);
+        carve((ServerLevel) p.level(), origin, look, 30.0, 2.5, 100.0F, false);
         for (LivingEntity e : nearby(p, 30.0)) {
             Vec3 v = e.getEyePosition().subtract(origin);
             double along = v.dot(look);
@@ -2539,6 +2555,174 @@ public class RandomPowersMod implements ModInitializer {
         return base.above();
     }
 
+    // ------------------------------------------------------- world effects
+
+    /** Set this to false to stop every ability from changing blocks. */
+    private static final boolean WORLD_EFFECTS = true;
+    private static final int MAX_BLOCKS = 3000;
+
+    /** Never touches air, fluids, chests/furnaces/signs (block entities) or unbreakable blocks like bedrock. */
+    private static boolean canChange(ServerLevel level, BlockPos pos, float maxHardness) {
+        net.minecraft.world.level.block.state.BlockState st = level.getBlockState(pos);
+        if (st.isAir() || !st.getFluidState().isEmpty()) return false;
+        if (level.getBlockEntity(pos) != null) return false;
+        float hardness = st.getDestroySpeed(level, pos);
+        return hardness >= 0.0F && hardness <= maxHardness;
+    }
+
+    /** Destroys blocks in a sphere. Blocks below minY are left alone (use it to keep the floor). */
+    private int blastBlocks(ServerLevel level, Vec3 center, double radius, float maxHardness, boolean drops, int minY) {
+        if (!WORLD_EFFECTS) return 0;
+        int r = (int) Math.ceil(radius);
+        BlockPos c = BlockPos.containing(center);
+        int count = 0;
+        for (int dx = -r; dx <= r; dx++) {
+            for (int dy = -r; dy <= r; dy++) {
+                for (int dz = -r; dz <= r; dz++) {
+                    if (dx * dx + dy * dy + dz * dz > radius * radius) continue;
+                    BlockPos pos = c.offset(dx, dy, dz);
+                    if (pos.getY() < minY || !canChange(level, pos, maxHardness)) continue;
+                    level.destroyBlock(pos, drops);
+                    if (++count >= MAX_BLOCKS) return count;
+                }
+            }
+        }
+        return count;
+    }
+
+    /** Tears a tunnel through blocks in a straight line. */
+    private int carve(ServerLevel level, Vec3 origin, Vec3 dir, double length, double radius, float maxHardness, boolean drops) {
+        int count = 0;
+        double step = Math.max(1.0, radius * 0.8);
+        for (double d = 1.0; d <= length && count < MAX_BLOCKS; d += step) {
+            count += blastBlocks(level, origin.add(dir.scale(d)), radius, maxHardness, drops, Integer.MIN_VALUE);
+        }
+        return count;
+    }
+
+    /** Frost: water turns to ice and the ground gets a layer of snow. */
+    private void freezeArea(ServerLevel level, Vec3 center, double radius) {
+        if (!WORLD_EFFECTS) return;
+        int r = (int) Math.ceil(radius);
+        BlockPos c = BlockPos.containing(center);
+        int count = 0;
+        for (int dx = -r; dx <= r; dx++) {
+            for (int dz = -r; dz <= r; dz++) {
+                if (dx * dx + dz * dz > radius * radius) continue;
+                for (int dy = -4; dy <= 4; dy++) {
+                    BlockPos pos = c.offset(dx, dy, dz);
+                    net.minecraft.world.level.block.state.BlockState st = level.getBlockState(pos);
+                    if (st.is(Blocks.WATER) && st.getFluidState().isSource()) {
+                        level.setBlockAndUpdate(pos, Blocks.ICE.defaultBlockState());
+                    } else if (level.getBlockState(pos.above()).isAir()
+                            && st.isFaceSturdy(level, pos, net.minecraft.core.Direction.UP)) {
+                        level.setBlockAndUpdate(pos.above(), Blocks.SNOW.defaultBlockState());
+                    } else {
+                        continue;
+                    }
+                    if (++count >= MAX_BLOCKS) return;
+                }
+            }
+        }
+    }
+
+    /** Fire Walker / Dragon: sets patches of the ground on fire. */
+    private void igniteGround(ServerLevel level, Vec3 center, double radius, int chancePercent) {
+        if (!WORLD_EFFECTS) return;
+        int r = (int) Math.ceil(radius);
+        BlockPos c = BlockPos.containing(center);
+        for (int dx = -r; dx <= r; dx++) {
+            for (int dz = -r; dz <= r; dz++) {
+                if (dx * dx + dz * dz > radius * radius) continue;
+                for (int dy = -3; dy <= 3; dy++) {
+                    BlockPos pos = c.offset(dx, dy, dz);
+                    if (!level.getBlockState(pos).isAir()) continue;
+                    BlockPos below = pos.below();
+                    if (!level.getBlockState(below).isFaceSturdy(level, below, net.minecraft.core.Direction.UP)) continue;
+                    if (random.nextInt(100) < chancePercent) level.setBlockAndUpdate(pos, Blocks.FIRE.defaultBlockState());
+                }
+            }
+        }
+    }
+
+    /** Plant: dirt turns to grass and flowers pop up. */
+    private void growArea(ServerLevel level, Vec3 center, double radius) {
+        if (!WORLD_EFFECTS) return;
+        net.minecraft.world.level.block.Block[] plants = {
+                Blocks.SHORT_GRASS, Blocks.SHORT_GRASS, Blocks.DANDELION, Blocks.POPPY };
+        int r = (int) Math.ceil(radius);
+        BlockPos c = BlockPos.containing(center);
+        for (int dx = -r; dx <= r; dx++) {
+            for (int dz = -r; dz <= r; dz++) {
+                if (dx * dx + dz * dz > radius * radius) continue;
+                for (int dy = -3; dy <= 3; dy++) {
+                    BlockPos pos = c.offset(dx, dy, dz);
+                    net.minecraft.world.level.block.state.BlockState st = level.getBlockState(pos);
+                    if (!level.getBlockState(pos.above()).isAir()) continue;
+                    if (st.is(Blocks.DIRT)) {
+                        level.setBlockAndUpdate(pos, Blocks.GRASS_BLOCK.defaultBlockState());
+                    } else if (st.is(Blocks.GRASS_BLOCK) && random.nextInt(100) < 35) {
+                        level.setBlockAndUpdate(pos.above(), plants[random.nextInt(plants.length)].defaultBlockState());
+                    }
+                }
+            }
+        }
+    }
+
+    /** Sandman: natural dirt and stone on the surface turns to sand. */
+    private void desertify(ServerLevel level, Vec3 center, double radius) {
+        if (!WORLD_EFFECTS) return;
+        int r = (int) Math.ceil(radius);
+        BlockPos c = BlockPos.containing(center);
+        for (int dx = -r; dx <= r; dx++) {
+            for (int dz = -r; dz <= r; dz++) {
+                if (dx * dx + dz * dz > radius * radius) continue;
+                for (int dy = -4; dy <= 4; dy++) {
+                    BlockPos pos = c.offset(dx, dy, dz);
+                    net.minecraft.world.level.block.state.BlockState st = level.getBlockState(pos);
+                    if (!st.is(net.minecraft.tags.BlockTags.DIRT) && !st.is(net.minecraft.tags.BlockTags.BASE_STONE_OVERWORLD)) continue;
+                    if (!level.getBlockState(pos.above()).isAir() || !canChange(level, pos, 5.0F)) continue;
+                    level.setBlockAndUpdate(pos, Blocks.SAND.defaultBlockState());
+                }
+            }
+        }
+    }
+
+    /** Stormcaller: a real lightning bolt. */
+    private void strike(ServerLevel level, Vec3 at) {
+        if (!WORLD_EFFECTS) return;
+        net.minecraft.world.entity.LightningBolt bolt = net.minecraft.world.entity.EntityType.LIGHTNING_BOLT.create(
+                level, net.minecraft.world.entity.EntitySpawnReason.TRIGGERED);
+        if (bolt == null) return;
+        bolt.setPos(at.x, at.y, at.z);
+        level.addFreshEntity(bolt);
+    }
+
+    /** Miner: breaks every ore in range and drops it. */
+    private int mineOres(ServerLevel level, Vec3 center, double radius) {
+        if (!WORLD_EFFECTS) return 0;
+        int r = (int) Math.ceil(radius);
+        BlockPos c = BlockPos.containing(center);
+        int count = 0;
+        for (int dx = -r; dx <= r; dx++) {
+            for (int dy = -r; dy <= r; dy++) {
+                for (int dz = -r; dz <= r; dz++) {
+                    if (dx * dx + dy * dy + dz * dz > radius * radius) continue;
+                    BlockPos pos = c.offset(dx, dy, dz);
+                    net.minecraft.world.level.block.state.BlockState st = level.getBlockState(pos);
+                    boolean ore = st.is(net.minecraft.tags.BlockTags.COAL_ORES) || st.is(net.minecraft.tags.BlockTags.IRON_ORES)
+                            || st.is(net.minecraft.tags.BlockTags.GOLD_ORES) || st.is(net.minecraft.tags.BlockTags.DIAMOND_ORES)
+                            || st.is(net.minecraft.tags.BlockTags.EMERALD_ORES) || st.is(net.minecraft.tags.BlockTags.COPPER_ORES)
+                            || st.is(net.minecraft.tags.BlockTags.LAPIS_ORES) || st.is(net.minecraft.tags.BlockTags.REDSTONE_ORES);
+                    if (!ore || !canChange(level, pos, 10.0F)) continue;
+                    level.destroyBlock(pos, true);
+                    if (++count >= 200) return count;
+                }
+            }
+        }
+        return count;
+    }
+
     // ------------------------------------------------------- rare: Tsundere & Sukuna
 
     /** Sukuna's slashes: hurts and slows everything around you. */
@@ -2607,12 +2791,14 @@ public class RandomPowersMod implements ModInitializer {
                 mod("attack", Attributes.ATTACK_DAMAGE, ADD, 4), mod("attack_speed", Attributes.ATTACK_SPEED, ADD, 1.0),
                 mod("reach", Attributes.ENTITY_INTERACTION_RANGE, ADD, 1.0), mod("speed", Attributes.MOVEMENT_SPEED, MULT, 0.1));
         passive("sukuna", "Cleave: your hits Wither targets for 3 seconds and Slow them. Dismantle: 25% of your hits also slash everything within 4 blocks (Instant Damage and Slowness II). Every kill heals you 3 hearts and gives Strength III for 5 seconds.");
-        ability("sukuna", "Dismantle: invisible slashes cut everything within 10 blocks (Instant Damage and Slowness II for 4 seconds), and you get Speed III and Strength III for 6 seconds.", 25, (p, server) -> {
+        ability("sukuna", "Dismantle: invisible slashes cut everything within 10 blocks (Instant Damage and Slowness II for 4 seconds), and you get Speed III and Strength III for 6 seconds. The slashes also cut a 10 block trench through soft blocks where you look.", 25, (p, server) -> {
+            carve((ServerLevel) p.level(), p.getEyePosition(), p.getLookAngle(), 10.0, 1.5, 8.0F, true);
             dismantle(p, 10.0, 0);
             fx(p, MobEffects.SPEED, 6, 2);
             fx(p, MobEffects.STRENGTH, 6, 2);
         });
-        ultimate("sukuna", "Malevolent Shrine: your domain opens. Everything within 20 blocks is shredded: Instant Damage II, Wither III for 6 seconds, Slowness IV, Weakness III and Mining Fatigue III for 8 seconds. You get Strength V, Speed IV, Resistance III and Regeneration III for 15 seconds.", 600, (p, server) -> {
+        ultimate("sukuna", "Malevolent Shrine: your domain opens. Everything within 20 blocks is shredded: Instant Damage II, Wither III for 6 seconds, Slowness IV, Weakness III and Mining Fatigue III for 8 seconds. You get Strength V, Speed IV, Resistance III and Regeneration III for 15 seconds. The shrine also shatters soft blocks within 12 blocks (the floor stays).", 600, (p, server) -> {
+            blastBlocks((ServerLevel) p.level(), p.position(), 12.0, 4.0F, false, p.blockPosition().getY());
             shrineFx(p);
             for (LivingEntity e : nearby(p, 20.0)) {
                 if (e.distanceToSqr(p) > 20.0 * 20.0) continue;
@@ -2868,13 +3054,15 @@ public class RandomPowersMod implements ModInitializer {
             fx(p, MobEffects.WATER_BREATHING, 20, 0);
         });
 
-        ultimate("fire_walker", "Inferno: sets everything within 12 blocks ablaze for 15 seconds, and you get Strength III and Speed II.", 300, (p, server) -> {
+        ultimate("fire_walker", "Inferno: sets everything within 12 blocks ablaze for 15 seconds, and you get Strength III and Speed II. The ground within 12 blocks catches fire.", 300, (p, server) -> {
+            igniteGround((ServerLevel) p.level(), p.position(), 12.0, 20);
             for (LivingEntity e : nearby(p, 12.0)) e.igniteForSeconds(15.0F);
             fx(p, MobEffects.STRENGTH, 15, 2);
             fx(p, MobEffects.SPEED, 15, 1);
         });
 
-        ultimate("hulk", "HULK SMASH: everything within 10 blocks is Slowed and Weakened for 8 seconds, and you get Strength V, Resistance III, Regeneration II and Jump Boost IV for 15 seconds.", 300, (p, server) -> {
+        ultimate("hulk", "HULK SMASH: everything within 10 blocks is Slowed and Weakened for 8 seconds, and you get Strength V, Resistance III, Regeneration II and Jump Boost IV for 15 seconds. The smash also shatters blocks within 6 blocks of you (the floor stays).", 300, (p, server) -> {
+            blastBlocks((ServerLevel) p.level(), p.position(), 6.0, 6.0F, true, p.blockPosition().getY());
             for (LivingEntity e : nearby(p, 10.0)) {
                 fx(e, MobEffects.SLOWNESS, 8, 2);
                 fx(e, MobEffects.WEAKNESS, 8, 0);
@@ -2919,7 +3107,8 @@ public class RandomPowersMod implements ModInitializer {
             fx(p, MobEffects.SLOW_FALLING, 20, 0);
         });
 
-        ultimate("miner", "Motherlode: Haste X for 20 seconds, Night Vision, and a stash of iron, gold, diamonds and emeralds.", 300, (p, server) -> {
+        ultimate("miner", "Motherlode: Haste X for 20 seconds, Night Vision, and a stash of iron, gold, diamonds and emeralds. Every ore within 10 blocks breaks and drops.", 300, (p, server) -> {
+            mineOres((ServerLevel) p.level(), p.position(), 10.0);
             fx(p, MobEffects.HASTE, 20, 9);
             fx(p, MobEffects.NIGHT_VISION, 20, 0);
             giveItem(p, new ItemStack(Items.IRON_INGOT, 16));
@@ -2942,7 +3131,8 @@ public class RandomPowersMod implements ModInitializer {
             fx(p, MobEffects.SLOWNESS, 12, 3);
         });
 
-        ultimate("plant", "Overgrowth: you and every player within 10 blocks get Regeneration IV and Saturation for 15 seconds, and you are fully healed.", 300, (p, server) -> {
+        ultimate("plant", "Overgrowth: you and every player within 10 blocks get Regeneration IV and Saturation for 15 seconds, and you are fully healed. Dirt within 12 blocks turns to grass and flowers bloom.", 300, (p, server) -> {
+            growArea((ServerLevel) p.level(), p.position(), 12.0);
             p.setHealth(p.getMaxHealth());
             for (ServerPlayer other : playersNear(p, server, 10.0)) {
                 fx(other, MobEffects.REGENERATION, 15, 3);
@@ -3063,7 +3253,8 @@ public class RandomPowersMod implements ModInitializer {
             }
         });
 
-        ultimate("dragon", "Dragon's Wrath: sets everything within 15 blocks ablaze for 15 seconds and Weakens and Slows it, and you get Strength V, Resistance III, Regeneration III and Speed III for 20 seconds.", 600, (p, server) -> {
+        ultimate("dragon", "Dragon's Wrath: sets everything within 15 blocks ablaze for 15 seconds and Weakens and Slows it, and you get Strength V, Resistance III, Regeneration III and Speed III for 20 seconds. The ground within 15 blocks catches fire.", 600, (p, server) -> {
+            igniteGround((ServerLevel) p.level(), p.position(), 15.0, 20);
             for (LivingEntity e : nearby(p, 15.0)) {
                 e.igniteForSeconds(15.0F);
                 fx(e, MobEffects.WEAKNESS, 10, 0);
