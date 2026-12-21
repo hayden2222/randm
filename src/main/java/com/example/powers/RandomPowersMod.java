@@ -81,6 +81,8 @@ import net.minecraft.world.phys.Vec3;
  *  - Powers also change your BODY (size, health, jump, reach...) through attributes.
  *  - Each power has real-life style abilities: passives (fire hits, flying, kill heals...)
  *    and an active /ability with a cooldown (Phoenix heals people nearby, etc).
+ *  - /power ui opens your character screen: toggle passives, particles and sounds, pick an unlockable
+ *    particle trail, and use your ability or ultimate with one click.
  *  - Operators can /power reroll and /power set.
  *  - Every power has its own particles, sounds and animations (see "particles, sounds & animations").
  *  - Ghosts are fully invisible: they can wear armor, but other players never see it
@@ -171,6 +173,7 @@ public class RandomPowersMod implements ModInitializer {
         registerRarePowers();
         registerEpicPowers();
         registerEngineer();
+        registerFunPowers();
         registerEffects();
 
         loadSettings();
@@ -296,6 +299,24 @@ public class RandomPowersMod implements ModInitializer {
             }
         });
 
+        // /power ui: run queued clicks, and draw cosmetic trails.
+        ServerTickEvents.END_SERVER_TICK.register(server -> {
+            if (!uiLater.isEmpty()) {
+                List<Runnable> run = new ArrayList<>(uiLater);
+                uiLater.clear();
+                for (Runnable r : run) r.run();
+            }
+            if (trails.isEmpty() || server.getTickCount() % 4 != 0) return;
+            for (ServerPlayer p : server.getPlayerList().getPlayers()) {
+                String trail = trails.get(p.getUUID());
+                ParticleOptions type = trail == null ? null : trailParticle(trail);
+                if (type == null || !p.isAlive() || p.isSpectator() || p.isInvisible()) continue;
+                State st = states.get(p.getUUID());
+                if ((st == null ? 1 : st.level) < trailLevel(trail)) continue;
+                ((ServerLevel) p.level()).sendParticles(type, p.getX(), p.getY() + 0.15, p.getZ(), 2, 0.25, 0.05, 0.25, 0.0);
+            }
+        });
+
         // On-hit passives.
         AttackEntityCallback.EVENT.register((player, world, hand, entity, hit) -> {
             if (!(player instanceof ServerPlayer sp)) return InteractionResult.PASS;
@@ -304,6 +325,7 @@ public class RandomPowersMod implements ModInitializer {
                     || sp.getAttackStrengthScale(0.5F) < 0.9F) return InteractionResult.PASS;
             String id = powerIdOf(sp);
             hitFx(sp, entity, id);
+            if (passivesOff.contains(sp.getUUID())) return InteractionResult.PASS;
             if (id.equals("fire_walker") || id.equals("dragon")) {
                 entity.igniteForSeconds(5.0F);
             } else if (entity instanceof LivingEntity target) {
@@ -366,6 +388,7 @@ public class RandomPowersMod implements ModInitializer {
                 }
             }
             if (!(entity instanceof ServerPlayer sp)) return true;
+            if (passivesOff.contains(sp.getUUID())) return true;
             if (powerIdOf(sp).equals("gojo") && source.getDirectEntity() != null) {
                 // Infinity: arrows never land. (Matched by entity id so it works across versions.)
                 String hitBy = source.getDirectEntity().getType().toString();
@@ -408,6 +431,22 @@ public class RandomPowersMod implements ModInitializer {
                     fx(sp, MobEffects.SPEED, 3, 3);
                     hurtFx(sp);
                 }
+                case "bee" -> {
+                    // Sting Back: whoever hurts you is poisoned.
+                    if (source.getEntity() instanceof LivingEntity stinger && stinger != sp) {
+                        fx(stinger, MobEffects.POISON, 4, 0);
+                        hurtFx(sp);
+                    }
+                }
+                case "creeper" -> {
+                    // Hiss: sometimes whoever hits you gets blasted back (no block damage).
+                    if (random.nextInt(4) == 0 && source.getEntity() instanceof LivingEntity puncher && puncher != sp) {
+                        ServerLevel sl = (ServerLevel) sp.level();
+                        pushAway(sl, puncher, sp, 4.0);
+                        burst(sl, ParticleTypes.EXPLOSION, sp.getX(), sp.getY() + 1.0, sp.getZ(), 2, 0.3, 0.0);
+                        sound(sl, sp.getX(), sp.getY(), sp.getZ(), SoundEvents.CREEPER_PRIMED, 0.8F, 1.2F);
+                    }
+                }
                 case "tsundere" -> {
                     // Tsun-tsun: whoever hits you gets told off.
                     if (source.getEntity() instanceof LivingEntity puncher && puncher != sp) {
@@ -428,6 +467,7 @@ public class RandomPowersMod implements ModInitializer {
             gainXp(killer, entity instanceof ServerPlayer ? 5 : 1);
             String id = powerIdOf(killer);
             killFx(killer, entity, id);
+            if (passivesOff.contains(killer.getUUID())) return;
             if (id.equals("wolverine")) {
                 killer.heal(6.0F);
             } else if (id.equals("vampire")) {
@@ -451,12 +491,14 @@ public class RandomPowersMod implements ModInitializer {
                 fx(killer, MobEffects.STRENGTH, 5, 2);
             } else if (id.equals("saitama")) {
                 killer.heal(4.0F);
+            } else if (id.equals("chef") && random.nextInt(100) < 30) {
+                giveItem(killer, new ItemStack(Items.COOKED_BEEF, 2));
             }
         });
 
         // Phoenix: a deadly hit revives you in flames, once every 5 minutes.
         ServerLivingEntityEvents.ALLOW_DEATH.register((entity, source, amount) -> {
-            if (!(entity instanceof ServerPlayer sp) || !powerIdOf(sp).equals("phoenix")) return true;
+            if (!(entity instanceof ServerPlayer sp) || !powerIdOf(sp).equals("phoenix") || passivesOff.contains(sp.getUUID())) return true;
             long now = System.currentTimeMillis();
             if (now < phoenixReady.getOrDefault(sp.getUUID(), 0L)) return true;
             phoenixReady.put(sp.getUUID(), now + 5 * 60 * 1000L);
@@ -472,7 +514,7 @@ public class RandomPowersMod implements ModInitializer {
 
         // Timelord: a deadly hit rewinds time 10 seconds, once every 4 minutes.
         ServerLivingEntityEvents.ALLOW_DEATH.register((entity, source, amount) -> {
-            if (!(entity instanceof ServerPlayer sp) || !powerIdOf(sp).equals("timelord")) return true;
+            if (!(entity instanceof ServerPlayer sp) || !powerIdOf(sp).equals("timelord") || passivesOff.contains(sp.getUUID())) return true;
             long now = System.currentTimeMillis();
             if (now < timelordReady.getOrDefault(sp.getUUID(), 0L)) return true;
             ServerLevel rewindFrom = (ServerLevel) sp.level();
@@ -549,6 +591,8 @@ public class RandomPowersMod implements ModInitializer {
                                         .executes(ctx -> powerInfo(ctx, StringArgumentType.getString(ctx, "name")))))
                         // /power menu, stats, trusted, trust, untrust  (anyone)
                         .then(Commands.literal("menu").executes(ctx -> openPowerMenu(ctx)))
+                        // /power ui  (anyone): your character screen
+                        .then(Commands.literal("ui").executes(ctx -> openPowerUi(ctx)))
                         .then(Commands.literal("stats").executes(ctx -> showStats(ctx)))
                         .then(Commands.literal("trusted").executes(ctx -> showTrusted(ctx)))
                         .then(Commands.literal("trust")
@@ -910,10 +954,10 @@ public class RandomPowersMod implements ModInitializer {
         double y = p.getY();
         double z = p.getZ();
 
-        sound(level, x, y, z, t.cast(), ult ? 1.5F : 1.0F, t.pitch());
+        castSound(p, level, x, y, z, t.cast(), ult ? 1.5F : 1.0F, t.pitch());
         if (ult) {
-            sound(level, x, y, z, t.ult(), 2.0F, t.pitch());
-            sound(level, x, y, z, SoundEvents.LIGHTNING_BOLT_THUNDER, 1.0F, 1.1F);
+            castSound(p, level, x, y, z, t.ult(), 2.0F, t.pitch());
+            castSound(p, level, x, y, z, SoundEvents.LIGHTNING_BOLT_THUNDER, 1.0F, 1.1F);
             burst(level, ParticleTypes.FIREWORK, x, y + 1.0, z, 40, 0.8, 0.15);
         } else {
             burst(level, t.accent(), x, y + 1.0, z, 12, 0.5, 0.08);
@@ -950,7 +994,7 @@ public class RandomPowersMod implements ModInitializer {
                 if (d > prev && d <= r) {
                     Vec3 m = mid(e);
                     burst(level, t.accent(), m.x, m.y, m.z, ult ? 14 : 8, 0.35, 0.05);
-                    sound(level, m.x, m.y, m.z, SoundEvents.AMETHYST_BLOCK_CHIME, 0.7F, 0.8F + (float) (d / maxR));
+                    castSound(p, level, m.x, m.y, m.z, SoundEvents.AMETHYST_BLOCK_CHIME, 0.7F, 0.8F + (float) (d / maxR));
                 }
             }
         });
@@ -1654,7 +1698,12 @@ public class RandomPowersMod implements ModInitializer {
     // -------------------------------------------------------------- passives
 
     private void passiveTick(ServerPlayer player, Power power) {
-        ambientFx(player, power);
+        if (!auraOff.contains(player.getUUID())) ambientFx(player, power);
+        if (passivesOff.contains(player.getUUID())) {
+            // Passives are switched off in /power ui: no tick bonuses (and Ghosts stop flying).
+            if (power.id().equals("ghost")) revokeFlight(player);
+            return;
+        }
         switch (power.id()) {
             case "yandere" -> yanderePassive(player);
             case "engineer" -> {
@@ -1779,6 +1828,19 @@ public class RandomPowersMod implements ModInitializer {
             case "hunter" -> {
                 // Tracker: everything nearby glows.
                 for (LivingEntity e : nearby(player, 20.0)) fx(e, MobEffects.GLOWING, 2, 0);
+            }
+            case "bard" -> {
+                // Catchy Tune: players close to you move a little faster.
+                for (LivingEntity e : everyone(player, 6.0)) {
+                    if (e instanceof ServerPlayer ally) fx(ally, MobEffects.SPEED, 3, 0);
+                }
+            }
+            case "axolotl" -> {
+                // Play Dead: when you're nearly dead you heal and harden.
+                if (player.getHealth() <= 4.0F) {
+                    fx(player, MobEffects.REGENERATION, 4, 1);
+                    fx(player, MobEffects.RESISTANCE, 4, 0);
+                }
             }
             default -> { }
         }
@@ -2147,6 +2209,14 @@ public class RandomPowersMod implements ModInitializer {
     /** Owner -> players the owner's area attacks and turrets leave alone. */
     private final Map<UUID, Set<UUID>> trusted = new HashMap<>();
     private final Map<UUID, Stats> stats = new HashMap<>();
+    /** /power ui settings (saved per player). A player in a set has that thing turned OFF. */
+    private final Set<UUID> passivesOff = new HashSet<>();
+    private final Set<UUID> auraOff = new HashSet<>();
+    private final Set<UUID> soundsOff = new HashSet<>();
+    /** Cosmetic particle trail each player picked in /power ui (uuid -> trail id). */
+    private final Map<UUID, String> trails = new HashMap<>();
+    /** UI clicks run on the next tick, so a menu is never closed from inside its own click. */
+    private final List<Runnable> uiLater = new ArrayList<>();
     private boolean playersDirty = false;
 
     private boolean isFriend(ServerPlayer owner, LivingEntity other) {
@@ -2243,6 +2313,14 @@ public class RandomPowersMod implements ModInitializer {
                     loaded.deaths = Integer.parseInt(parts[1]);
                     loaded.abilities = Integer.parseInt(parts[2]);
                     loaded.ultimates = Integer.parseInt(parts[3]);
+                } else if (key.startsWith("ui.")) {
+                    String[] parts = value.split(",");
+                    if (parts.length < 4) continue;
+                    UUID who = UUID.fromString(key.substring(3));
+                    if (parts[0].equals("1")) passivesOff.add(who);
+                    if (parts[1].equals("1")) auraOff.add(who);
+                    if (parts[2].equals("1")) soundsOff.add(who);
+                    if (trailParticle(parts[3]) != null) trails.put(who, parts[3]);
                 }
             } catch (IllegalArgumentException e) {
                 System.err.println("[random_powers] Skipping bad player entry: " + key);
@@ -2259,6 +2337,15 @@ public class RandomPowersMod implements ModInitializer {
         });
         stats.forEach((id, st) -> props.setProperty("stats." + id,
                 st.kills + "," + st.deaths + "," + st.abilities + "," + st.ultimates));
+        Set<UUID> uiPlayers = new HashSet<>(passivesOff);
+        uiPlayers.addAll(auraOff);
+        uiPlayers.addAll(soundsOff);
+        uiPlayers.addAll(trails.keySet());
+        for (UUID who : uiPlayers) {
+            props.setProperty("ui." + who, (passivesOff.contains(who) ? "1" : "0") + ","
+                    + (auraOff.contains(who) ? "1" : "0") + "," + (soundsOff.contains(who) ? "1" : "0")
+                    + "," + trails.getOrDefault(who, "none"));
+        }
         Path file = playerDataFile();
         Path temp = file.resolveSibling(file.getFileName() + ".tmp");
         try {
@@ -2331,7 +2418,11 @@ public class RandomPowersMod implements ModInitializer {
     }
 
     private int openPowerMenu(CommandContext<CommandSourceStack> ctx) throws CommandSyntaxException {
-        ServerPlayer p = ctx.getSource().getPlayerOrException();
+        openPowerList(ctx.getSource().getPlayerOrException());
+        return 1;
+    }
+
+    private void openPowerList(ServerPlayer p) {
         List<Power> shown = new ArrayList<>(powers.values());
         net.minecraft.world.SimpleContainer icons = new net.minecraft.world.SimpleContainer(MENU_SIZE);
         for (int i = 0; i < Math.min(MENU_SIZE, shown.size()); i++) {
@@ -2347,7 +2438,394 @@ public class RandomPowersMod implements ModInitializer {
                     if (slot < shown.size()) describePower(p, shown.get(slot));
                 }),
                 Component.literal("Powers: click one to read about it")));
+    }
+
+    // ============================================================ POWER UI (/power ui)
+
+    private static final int UI_POWER = 4;
+    private static final int UI_PASSIVE = 10;
+    private static final int UI_AURA = 12;
+    private static final int UI_SOUND = 14;
+    private static final int UI_ALL = 16;
+    private static final int UI_ABILITY = 29;
+    private static final int UI_STATS = 31;
+    private static final int UI_ULT = 33;
+    private static final int UI_TRAIL_LABEL = 37;
+    private static final int UI_TRAIL_FIRST = 38;
+    private static final int UI_CLOSE = 49;
+
+    private static final String[] TRAIL_IDS = {"none", "hearts", "notes", "magic"};
+    private static final String[] TRAIL_NAMES = {"No trail", "Heart trail", "Music trail", "Magic trail"};
+    private static final int[] TRAIL_LEVEL = {1, 2, 3, 4};
+
+    private static ParticleOptions trailParticle(String id) {
+        return switch (id) {
+            case "hearts" -> ParticleTypes.HEART;
+            case "notes" -> ParticleTypes.NOTE;
+            case "magic" -> ParticleTypes.ENCHANT;
+            default -> null;
+        };
+    }
+
+    private static int trailLevel(String id) {
+        for (int i = 0; i < TRAIL_IDS.length; i++) {
+            if (TRAIL_IDS[i].equals(id)) return TRAIL_LEVEL[i];
+        }
         return 1;
+    }
+
+    private static net.minecraft.world.level.ItemLike trailItem(int i) {
+        return switch (i) {
+            case 1 -> Items.PINK_DYE;
+            case 2 -> Items.MUSIC_DISC_CAT;
+            case 3 -> Items.ENCHANTED_BOOK;
+            default -> Items.BARRIER;
+        };
+    }
+
+    /** Like sound(), but silent when the caster turned cast sounds off in /power ui. */
+    private void castSound(ServerPlayer p, ServerLevel level, double x, double y, double z,
+                           SoundEvent sound, float volume, float pitch) {
+        if (soundsOff.contains(p.getUUID())) return;
+        sound(level, x, y, z, sound, volume, pitch);
+    }
+
+    private static Component loreLine(String text) {
+        return Component.literal(text).withStyle(style -> style.withItalic(false));
+    }
+
+    private static void addWrapped(List<Component> out, String color, String text) {
+        StringBuilder line = new StringBuilder();
+        for (String word : text.split(" ")) {
+            if (line.length() > 0 && line.length() + word.length() > 38) {
+                out.add(loreLine(color + line));
+                line.setLength(0);
+            }
+            if (line.length() > 0) line.append(' ');
+            line.append(word);
+        }
+        if (line.length() > 0) out.add(loreLine(color + line));
+    }
+
+    private static ItemStack uiIcon(net.minecraft.world.level.ItemLike item, String name, List<Component> lore) {
+        ItemStack stack = new ItemStack(item);
+        stack.set(net.minecraft.core.component.DataComponents.CUSTOM_NAME, loreLine(name));
+        if (!lore.isEmpty()) {
+            stack.set(net.minecraft.core.component.DataComponents.LORE, new net.minecraft.world.item.component.ItemLore(lore));
+        }
+        return stack;
+    }
+
+    private static ItemStack toggleIcon(boolean on, net.minecraft.world.level.ItemLike onItem,
+                                        net.minecraft.world.level.ItemLike offItem, String label, String detail) {
+        List<Component> lore = new ArrayList<>();
+        addWrapped(lore, "\u00a77", detail);
+        lore.add(loreLine("\u00a7eClick to turn " + (on ? "off" : "on") + "."));
+        return uiIcon(on ? onItem : offItem, (on ? "\u00a7a" : "\u00a7c") + label + ": " + (on ? "ON" : "OFF"), lore);
+    }
+
+    /** Turns a setting on or off. Returns true when it is now ON. */
+    private static boolean flipOff(Set<UUID> off, UUID id) {
+        if (off.remove(id)) return true;
+        off.add(id);
+        return false;
+    }
+
+    private void fillUi(ServerPlayer p, net.minecraft.world.SimpleContainer icons) {
+        UUID id = p.getUUID();
+        State st = states.get(id);
+        Power power = st == null ? null : powers.get(st.powerId);
+        if (power == null) return;
+        for (int i = 0; i < MENU_SIZE; i++) icons.setItem(i, uiIcon(Items.GRAY_STAINED_GLASS_PANE, " ", List.of()));
+
+        // Your power
+        List<Component> info = new ArrayList<>();
+        addWrapped(info, "\u00a7a", "+ " + power.upside());
+        addWrapped(info, "\u00a7c", "- " + power.downside());
+        info.add(loreLine("\u00a76Level " + st.level + " \u00a77(" + st.xp + " xp)"));
+        Body body = bodies.get(power.id());
+        if (body != null) addWrapped(info, "\u00a7b", "Body: " + body.text());
+        icons.setItem(UI_POWER, uiIcon(isEpic(power.id()) ? Items.NETHER_STAR
+                : isRare(power.id()) ? Items.DIAMOND : Items.TOTEM_OF_UNDYING,
+                "\u00a7e\u00a7l" + power.name(), info));
+
+        // Toggles
+        String passive = passives.get(power.id());
+        icons.setItem(UI_PASSIVE, toggleIcon(!passivesOff.contains(id), Items.LIME_DYE, Items.RED_DYE, "Passives",
+                (passive == null ? "Your power has no passive." : passive)
+                        + " Only your hit, hurt, kill and tick bonuses switch off. Potion buffs and your body stay."));
+        icons.setItem(UI_AURA, toggleIcon(!auraOff.contains(id), Items.BLAZE_POWDER, Items.GUNPOWDER, "Aura particles",
+                "The particles that swirl around you all the time."));
+        icons.setItem(UI_SOUND, toggleIcon(!soundsOff.contains(id), Items.NOTE_BLOCK, Items.BARRIER, "Cast sounds",
+                "The sounds your ability and ultimate make."));
+        icons.setItem(UI_ALL, uiIcon(Items.BOOK, "\u00a7fAll powers",
+                List.of(loreLine("\u00a77Browse every power and read about it."))));
+
+        // Ability and ultimate buttons
+        Ability ability = abilities.get(power.id());
+        List<Component> abilityLore = new ArrayList<>();
+        if (ability == null) {
+            abilityLore.add(loreLine("\u00a77Your power has no ability."));
+        } else {
+            addWrapped(abilityLore, "\u00a77", ability.text());
+            Long ready = nextUse.get(id);
+            abilityLore.add(loreLine(ready != null && ready > System.currentTimeMillis()
+                    ? "\u00a7cReady in " + timeLeft(ready) : "\u00a7aReady! Click to use."));
+        }
+        icons.setItem(UI_ABILITY, uiIcon(Items.BLAZE_ROD, "\u00a7eAbility", abilityLore));
+
+        Ultimate ult = ultimates.get(power.id());
+        List<Component> ultLore = new ArrayList<>();
+        if (ult == null) {
+            ultLore.add(loreLine("\u00a77Your power has no ultimate."));
+        } else {
+            addWrapped(ultLore, "\u00a77", ult.text());
+            Long ready = ultNextUse.get(id);
+            ultLore.add(loreLine(ready != null && ready > System.currentTimeMillis()
+                    ? "\u00a7cReady in " + timeLeft(ready) : "\u00a7aReady! Click to use."));
+        }
+        icons.setItem(UI_ULT, uiIcon(Items.END_CRYSTAL, "\u00a7cUltimate", ultLore));
+
+        Stats mine = statsOf(id);
+        icons.setItem(UI_STATS, uiIcon(Items.NAME_TAG, "\u00a76Your stats", List.of(
+                loreLine("\u00a77Kills: \u00a7e" + mine.kills),
+                loreLine("\u00a77Deaths: \u00a7e" + mine.deaths),
+                loreLine("\u00a77Abilities used: \u00a7e" + mine.abilities),
+                loreLine("\u00a77Ultimates used: \u00a7e" + mine.ultimates))));
+
+        // Cosmetic trails, unlocked by leveling up
+        icons.setItem(UI_TRAIL_LABEL, uiIcon(Items.FIREWORK_STAR, "\u00a7dCosmetic trails", List.of(
+                loreLine("\u00a77A particle trail behind you."),
+                loreLine("\u00a77Unlocked by leveling up. Just for looks."))));
+        String picked = trails.getOrDefault(id, "none");
+        for (int i = 0; i < TRAIL_IDS.length; i++) {
+            boolean locked = st.level < TRAIL_LEVEL[i];
+            boolean chosen = TRAIL_IDS[i].equals(picked);
+            icons.setItem(UI_TRAIL_FIRST + i, uiIcon(locked ? Items.GRAY_DYE : trailItem(i),
+                    (chosen ? "\u00a7a" : locked ? "\u00a78" : "\u00a7f") + TRAIL_NAMES[i],
+                    List.of(loreLine(chosen ? "\u00a7aSelected" : locked
+                            ? "\u00a7cUnlocks at level " + TRAIL_LEVEL[i] : "\u00a7eClick to use"))));
+        }
+
+        icons.setItem(UI_CLOSE, uiIcon(Items.BARRIER, "\u00a7cClose", List.of()));
+    }
+
+    private int openPowerUi(CommandContext<CommandSourceStack> ctx) throws CommandSyntaxException {
+        ServerPlayer p = ctx.getSource().getPlayerOrException();
+        State st = states.get(p.getUUID());
+        if (st == null || !powers.containsKey(st.powerId)) {
+            ctx.getSource().sendFailure(Component.literal("You don't have a power yet."));
+            return 0;
+        }
+        net.minecraft.world.SimpleContainer icons = new net.minecraft.world.SimpleContainer(MENU_SIZE);
+        fillUi(p, icons);
+        p.openMenu(new net.minecraft.world.SimpleMenuProvider(
+                (containerId, inventory, player) -> new PowerMenu(containerId, inventory, icons,
+                        slot -> clickUi(p, icons, slot)),
+                Component.literal("Your Power")));
+        return 1;
+    }
+
+    private void clickUi(ServerPlayer p, net.minecraft.world.SimpleContainer icons, int slot) {
+        UUID id = p.getUUID();
+        State st = states.get(id);
+        if (st == null) return;
+        MinecraftServer server = ((ServerLevel) p.level()).getServer();
+        switch (slot) {
+            case UI_PASSIVE -> {
+                boolean on = flipOff(passivesOff, id);
+                if (!on && powerIdOf(p).equals("ghost")) revokeFlight(p);
+                p.sendSystemMessage(Component.literal("\u00a77Passives: " + (on ? "\u00a7aON" : "\u00a7cOFF")));
+            }
+            case UI_AURA -> {
+                boolean on = flipOff(auraOff, id);
+                p.sendSystemMessage(Component.literal("\u00a77Aura particles: " + (on ? "\u00a7aON" : "\u00a7cOFF")));
+            }
+            case UI_SOUND -> {
+                boolean on = flipOff(soundsOff, id);
+                p.sendSystemMessage(Component.literal("\u00a77Cast sounds: " + (on ? "\u00a7aON" : "\u00a7cOFF")));
+            }
+            case UI_ALL -> {
+                uiLater.add(() -> openPowerList(p));
+                return;
+            }
+            case UI_ABILITY -> {
+                uiLater.add(() -> {
+                    p.closeContainer();
+                    server.getCommands().performPrefixedCommand(p.createCommandSourceStack(), "ability");
+                });
+                return;
+            }
+            case UI_ULT -> {
+                uiLater.add(() -> {
+                    p.closeContainer();
+                    server.getCommands().performPrefixedCommand(p.createCommandSourceStack(), "ultimate");
+                });
+                return;
+            }
+            case UI_CLOSE -> {
+                uiLater.add(p::closeContainer);
+                return;
+            }
+            default -> {
+                int t = slot - UI_TRAIL_FIRST;
+                if (t < 0 || t >= TRAIL_IDS.length) return;
+                if (st.level < TRAIL_LEVEL[t]) {
+                    denyFx(p);
+                    p.sendSystemMessage(Component.literal("\u00a7cThat trail unlocks at level " + TRAIL_LEVEL[t] + "."));
+                    return;
+                }
+                if (t == 0) trails.remove(id);
+                else trails.put(id, TRAIL_IDS[t]);
+            }
+        }
+        playersDirty = true;
+        cue(p, SoundEvents.EXPERIENCE_ORB_PICKUP, 0.5F, 1.6F);
+        fillUi(p, icons);
+    }
+
+    // ============================================================ FUN POWERS: Chef, Bee, Bard, Creeper, Axolotl
+
+    private void registerFunPowers() {
+        // ========================================================= CHEF
+        add("Chef", "Well fed and sturdy. Your cooking heals the people around you.",
+                List.of(MobEffects.HEALTH_BOOST), 0,
+                "Too busy cooking to fight: weak punches.", List.of(MobEffects.WEAKNESS), 0);
+        body("chef", "Round and sturdy from tasting everything.",
+                mod("health", Attributes.MAX_HEALTH, ADD, 2), mod("kb", Attributes.KNOCKBACK_RESISTANCE, ADD, 0.1));
+        passive("chef", "Fresh Meat: 30% of your kills give you 2 cooked beef.");
+        ability("chef", "Feast: you and players within 8 blocks heal 2 hearts and get a full belly and Regeneration II for 6 seconds, and you get 3 cooked beef.", 45, (p, server) -> {
+            for (ServerPlayer guest : playersNear(p, server, 8.0)) {
+                guest.heal(4.0F);
+                fx(guest, MobEffects.SATURATION, 1, 0);
+                fx(guest, MobEffects.REGENERATION, 6, 1);
+                burst((ServerLevel) guest.level(), ParticleTypes.HAPPY_VILLAGER, guest.getX(), guest.getY() + 1.0, guest.getZ(), 8, 0.4, 0.0);
+            }
+            giveItem(p, new ItemStack(Items.COOKED_BEEF, 3));
+        });
+        ultimate("chef", "Banquet: players within 12 blocks heal 8 hearts, get Regeneration II and Absorption II for 12 seconds, and get a golden carrot and a pumpkin pie.", 300, (p, server) -> {
+            for (ServerPlayer guest : playersNear(p, server, 12.0)) {
+                guest.heal(16.0F);
+                fx(guest, MobEffects.SATURATION, 1, 0);
+                fx(guest, MobEffects.REGENERATION, 12, 1);
+                fx(guest, MobEffects.ABSORPTION, 12, 1);
+                giveItem(guest, new ItemStack(Items.GOLDEN_CARROT, 1));
+                giveItem(guest, new ItemStack(Items.PUMPKIN_PIE, 1));
+                guest.sendSystemMessage(Component.literal("\u00a76" + p.getName().getString() + " \u00a77served you a banquet!"));
+            }
+        });
+        theme("chef", ParticleTypes.HAPPY_VILLAGER, ParticleTypes.SMOKE, SoundEvents.VILLAGER_TRADE, 0.8F, SoundEvents.UI_TOAST_CHALLENGE_COMPLETE);
+
+        // ========================================================= BEE
+        add("Bee", "Tiny and quick, and you float down gently. Anyone who hurts you gets stung.",
+                List.of(MobEffects.SPEED, MobEffects.SLOW_FALLING), 0,
+                "Honey makes digging sluggish.", List.of(MobEffects.MINING_FATIGUE), 0);
+        body("bee", "Small and fuzzy with fragile wings.",
+                mod("scale", Attributes.SCALE, MULT, -0.25), mod("health", Attributes.MAX_HEALTH, ADD, -2),
+                mod("speed", Attributes.MOVEMENT_SPEED, MULT, 0.05));
+        passive("bee", "Sting Back: whoever hurts you is poisoned for 4 seconds.");
+        ability("bee", "Swarm: everything within 7 blocks that isn't a friend gets Poison for 5 seconds, Slowness II for 4 seconds and a glowing outline.", 35, (p, server) -> {
+            for (LivingEntity e : nearby(p, 7.0)) {
+                fx(e, MobEffects.POISON, 5, 0);
+                fx(e, MobEffects.SLOWNESS, 4, 1);
+                fx(e, MobEffects.GLOWING, 5, 0);
+            }
+        });
+        ultimate("bee", "Hive Mind: everything within 12 blocks that isn't a friend gets Poison II, Slowness II and Weakness for 8 seconds. You get Speed III, Slow Falling and Absorption for 15 seconds.", 240, (p, server) -> {
+            for (LivingEntity e : nearby(p, 12.0)) {
+                fx(e, MobEffects.POISON, 8, 1);
+                fx(e, MobEffects.SLOWNESS, 8, 1);
+                fx(e, MobEffects.WEAKNESS, 8, 0);
+            }
+            fx(p, MobEffects.SPEED, 15, 2);
+            fx(p, MobEffects.SLOW_FALLING, 15, 0);
+            fx(p, MobEffects.ABSORPTION, 15, 0);
+        });
+        theme("bee", ParticleTypes.FALLING_HONEY, ParticleTypes.WAX_ON, SoundEvents.BEE_STING, 1.4F, SoundEvents.UI_TOAST_CHALLENGE_COMPLETE);
+
+        // ========================================================= BARD
+        add("Bard", "Your music lifts the mood: players near you move a little faster.",
+                List.of(MobEffects.SPEED), 0,
+                "Tone deaf in a fight: weak punches.", List.of(MobEffects.WEAKNESS), 0);
+        body("bard", "Light on your feet.",
+                mod("speed", Attributes.MOVEMENT_SPEED, MULT, 0.05), mod("health", Attributes.MAX_HEALTH, ADD, 2));
+        passive("bard", "Catchy Tune: players within 6 blocks of you get Speed I.");
+        ability("bard", "Power Ballad: players within 10 blocks get Speed II, Haste II and Regeneration for 10 seconds, while enemies within 10 blocks get Nausea and Slowness for 5 seconds.", 40, (p, server) -> {
+            for (ServerPlayer fan : playersNear(p, server, 10.0)) {
+                fx(fan, MobEffects.SPEED, 10, 1);
+                fx(fan, MobEffects.HASTE, 10, 1);
+                fx(fan, MobEffects.REGENERATION, 10, 0);
+            }
+            for (LivingEntity e : nearby(p, 10.0)) {
+                fx(e, MobEffects.NAUSEA, 5, 0);
+                fx(e, MobEffects.SLOWNESS, 5, 0);
+            }
+        });
+        ultimate("bard", "Encore: players within 14 blocks get Strength II, Speed II, Resistance and Regeneration II for 15 seconds, while enemies within 14 blocks get Slowness II, Nausea and Weakness for 8 seconds.", 300, (p, server) -> {
+            for (ServerPlayer fan : playersNear(p, server, 14.0)) {
+                fx(fan, MobEffects.STRENGTH, 15, 1);
+                fx(fan, MobEffects.SPEED, 15, 1);
+                fx(fan, MobEffects.RESISTANCE, 15, 0);
+                fx(fan, MobEffects.REGENERATION, 15, 1);
+            }
+            for (LivingEntity e : nearby(p, 14.0)) {
+                fx(e, MobEffects.SLOWNESS, 8, 1);
+                fx(e, MobEffects.NAUSEA, 8, 0);
+                fx(e, MobEffects.WEAKNESS, 8, 0);
+            }
+        });
+        theme("bard", ParticleTypes.NOTE, ParticleTypes.ENCHANT, SoundEvents.AMETHYST_BLOCK_RESONATE, 1.2F, SoundEvents.UI_TOAST_CHALLENGE_COMPLETE);
+
+        // ========================================================= CREEPER
+        add("Creeper", "Tough and explosive: sometimes whoever hits you gets blasted away. It never breaks blocks.",
+                List.of(MobEffects.RESISTANCE), 0,
+                "Hissing gives you away: you glow.", List.of(MobEffects.GLOWING), 0);
+        body("creeper", "Lanky, green and hard to knock over.",
+                mod("kb", Attributes.KNOCKBACK_RESISTANCE, ADD, 0.2), mod("health", Attributes.MAX_HEALTH, ADD, 2));
+        passive("creeper", "Hiss: 25% of the time someone hits you they get blasted 4 blocks away.");
+        ability("creeper", "Boom: everything within 5 blocks that isn't a friend is blasted 6 blocks away and takes 3 hearts of damage. You get Resistance III for 3 seconds. No block damage.", 30, (p, server) -> {
+            ServerLevel level = (ServerLevel) p.level();
+            for (LivingEntity e : nearby(p, 5.0)) {
+                pushAway(level, e, p, 6.0);
+                e.hurtServer(level, level.damageSources().indirectMagic(p, p), 6.0F);
+            }
+            fx(p, MobEffects.RESISTANCE, 3, 2);
+            burst(level, ParticleTypes.EXPLOSION, p.getX(), p.getY() + 1.0, p.getZ(), 4, 0.8, 0.0);
+        });
+        ultimate("creeper", "Big Boom: everything within 10 blocks that isn't a friend is blasted 10 blocks away and takes 6 hearts of damage. You get Resistance III for 6 seconds. No block damage.", 240, (p, server) -> {
+            ServerLevel level = (ServerLevel) p.level();
+            for (LivingEntity e : nearby(p, 10.0)) {
+                pushAway(level, e, p, 10.0);
+                e.hurtServer(level, level.damageSources().indirectMagic(p, p), 12.0F);
+            }
+            fx(p, MobEffects.RESISTANCE, 6, 2);
+            burst(level, ParticleTypes.EXPLOSION, p.getX(), p.getY() + 1.0, p.getZ(), 10, 2.0, 0.0);
+        });
+        theme("creeper", ParticleTypes.SMOKE, ParticleTypes.EXPLOSION, SoundEvents.CREEPER_PRIMED, 1.0F, SoundEvents.LIGHTNING_BOLT_IMPACT);
+
+        // ========================================================= AXOLOTL
+        add("Axolotl", "Calm and squishy: you breathe underwater, and when you're nearly dead you play dead and heal.",
+                List.of(MobEffects.WATER_BREATHING), 0,
+                "Dry skin makes you a bit slow.", List.of(MobEffects.SLOWNESS), 0);
+        body("axolotl", "Small, squishy and extra healthy.",
+                mod("scale", Attributes.SCALE, MULT, -0.15), mod("health", Attributes.MAX_HEALTH, ADD, 4));
+        passive("axolotl", "Play Dead: at 2 hearts or less you get Regeneration II and Resistance for 4 seconds, refreshed every second.");
+        ability("axolotl", "Splash: players within 8 blocks get Regeneration II for 8 seconds and Water Breathing for 20 seconds, while enemies within 8 blocks get Slowness II for 4 seconds.", 35, (p, server) -> {
+            for (ServerPlayer friend : playersNear(p, server, 8.0)) {
+                fx(friend, MobEffects.REGENERATION, 8, 1);
+                fx(friend, MobEffects.WATER_BREATHING, 20, 0);
+            }
+            for (LivingEntity e : nearby(p, 8.0)) fx(e, MobEffects.SLOWNESS, 4, 1);
+        });
+        ultimate("axolotl", "Tidal Hug: players within 12 blocks heal 8 hearts and get Regeneration III and Resistance II for 10 seconds, and you get Absorption III for 15 seconds.", 300, (p, server) -> {
+            for (ServerPlayer friend : playersNear(p, server, 12.0)) {
+                friend.heal(16.0F);
+                fx(friend, MobEffects.REGENERATION, 10, 2);
+                fx(friend, MobEffects.RESISTANCE, 10, 1);
+            }
+            fx(p, MobEffects.ABSORPTION, 15, 2);
+        });
+        theme("axolotl", ParticleTypes.BUBBLE, ParticleTypes.SPLASH, SoundEvents.AXOLOTL_SPLASH, 1.0F, SoundEvents.BEACON_POWER_SELECT);
     }
 
     // ============================================================ ENGINEER
