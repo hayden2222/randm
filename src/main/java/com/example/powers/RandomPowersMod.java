@@ -170,10 +170,35 @@ public class RandomPowersMod implements ModInitializer {
         registerYandere();
         registerRarePowers();
         registerEpicPowers();
+        registerEngineer();
         registerEffects();
+
+        loadSettings();
+        loadPlayerData();
+        registerStats();
 
         saveFile = FabricLoader.getInstance().getConfigDir().resolve("random_powers.properties");
         load();
+
+        // Write any unsaved xp and levels before the server closes.
+        net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents.SERVER_STOPPING.register(server -> {
+            save();
+            savePlayerData();
+        });
+
+        // Respawn with your body and level already applied, and every heart filled.
+        net.fabricmc.fabric.api.entity.event.v1.ServerPlayerEvents.AFTER_RESPAWN.register((oldPlayer, player, alive) -> {
+            State state = states.get(player.getUUID());
+            Power power = state == null ? null : powers.get(state.powerId);
+            if (power == null) return;
+            apply(player, power);
+            applyBody(player, power);
+            applyLevel(player, state);
+            if (!alive) player.setHealth(player.getMaxHealth());
+        });
+
+        ServerPlayConnectionEvents.DISCONNECT.register((handler, server) ->
+                pendingTitle.remove(handler.getPlayer().getUUID()));
 
         ServerPlayConnectionEvents.JOIN.register((handler, sender, server) -> {
             ServerPlayer player = handler.getPlayer();
@@ -208,7 +233,12 @@ public class RandomPowersMod implements ModInitializer {
                 dirty = false;
                 save();
             }
+            if (playersDirty) {
+                playersDirty = false;
+                savePlayerData();
+            }
             for (ServerPlayer p : new ArrayList<>(server.getPlayerList().getPlayers())) {
+                showTimers(p);
                 if (p.isAlive() && pendingEnd.remove(p.getUUID())) sendToOuterEnd(p, server);
                 if (p.isAlive() && pendingNether.remove(p.getUUID())) sendToNether(p, server);
                 int[] titleWait = pendingTitle.get(p.getUUID());
@@ -269,6 +299,9 @@ public class RandomPowersMod implements ModInitializer {
         // On-hit passives.
         AttackEntityCallback.EVENT.register((player, world, hand, entity, hit) -> {
             if (!(player instanceof ServerPlayer sp)) return InteractionResult.PASS;
+            // Passives need a charged hit, so spam-clicking can't trigger them over and over.
+            if (sp.isSpectator() || !(entity instanceof LivingEntity living) || !living.isAlive()
+                    || sp.getAttackStrengthScale(0.5F) < 0.9F) return InteractionResult.PASS;
             String id = powerIdOf(sp);
             hitFx(sp, entity, id);
             if (id.equals("fire_walker") || id.equals("dragon")) {
@@ -509,6 +542,33 @@ public class RandomPowersMod implements ModInitializer {
                         .then(Commands.literal("who").executes(ctx -> who(ctx)))
                         // /power list  (anyone)
                         .then(Commands.literal("list").executes(ctx -> listPowers(ctx)))
+                        // /power info <power>  (anyone)
+                        .then(Commands.literal("info")
+                                .then(Commands.argument("name", StringArgumentType.word())
+                                        .suggests((ctx, builder) -> SharedSuggestionProvider.suggest(powers.keySet(), builder))
+                                        .executes(ctx -> powerInfo(ctx, StringArgumentType.getString(ctx, "name")))))
+                        // /power menu, stats, trusted, trust, untrust  (anyone)
+                        .then(Commands.literal("menu").executes(ctx -> openPowerMenu(ctx)))
+                        .then(Commands.literal("stats").executes(ctx -> showStats(ctx)))
+                        .then(Commands.literal("trusted").executes(ctx -> showTrusted(ctx)))
+                        .then(Commands.literal("trust")
+                                .then(Commands.argument("player", EntityArgument.player())
+                                        .executes(ctx -> setTrust(ctx, EntityArgument.getPlayer(ctx, "player"), true))))
+                        .then(Commands.literal("untrust")
+                                .then(Commands.argument("player", EntityArgument.player())
+                                        .executes(ctx -> setTrust(ctx, EntityArgument.getPlayer(ctx, "player"), false))))
+                        // /power reload  (operators): re-reads the settings file
+                        .then(Commands.literal("reload")
+                                .requires(RandomPowersMod::isOp)
+                                .executes(ctx -> {
+                                    loadSettings();
+                                    ctx.getSource().sendSuccess(() -> Component.literal("Power settings reloaded."), true);
+                                    return 1;
+                                }))
+                        // /power cooldowns  (anyone)
+                        .then(Commands.literal("cooldowns").executes(ctx -> showCooldowns(ctx)))
+                        // /power top  (anyone)
+                        .then(Commands.literal("top").executes(ctx -> showTop(ctx)))
                         // /power reroll [player]  (operators)
                         .then(Commands.literal("reroll")
                                 .requires(RandomPowersMod::isOp)
@@ -563,7 +623,9 @@ public class RandomPowersMod implements ModInitializer {
             denyFx(p);
             return 0;
         }
-        nextUse.put(p.getUUID(), now + cooldownMillis(p, ability.cooldownSeconds()));
+        nextUse.put(p.getUUID(), now + cooldownMillis(p, abilitySeconds(power.id(), ability)));
+        statsOf(p.getUUID()).abilities++;
+        playersDirty = true;
         ability.action().run(p, ctx.getSource().getServer());
         return 1;
     }
@@ -586,12 +648,79 @@ public class RandomPowersMod implements ModInitializer {
             denyFx(p);
             return 0;
         }
-        ultNextUse.put(p.getUUID(), now + cooldownMillis(p, ult.cooldownSeconds()));
+        ultNextUse.put(p.getUUID(), now + cooldownMillis(p, ultimateSeconds(power.id(), ult)));
+        statsOf(p.getUUID()).ultimates++;
+        playersDirty = true;
         ult.action().run(p, ctx.getSource().getServer());
         String title = ult.text().substring(0, ult.text().indexOf(':'));
         ctx.getSource().getServer().getPlayerList().broadcastSystemMessage(Component.literal(
                 "\u00a7c\u00a7lULTIMATE! \u00a7r\u00a7e" + p.getName().getString()
                         + " \u00a77unleashed \u00a76" + title + "\u00a77!"), false);
+        return 1;
+    }
+
+    private int powerInfo(CommandContext<CommandSourceStack> ctx, String name) {
+        Power power = powers.get(name.toLowerCase());
+        if (power == null) {
+            ctx.getSource().sendFailure(Component.literal("Unknown power. Use /power list."));
+            return 0;
+        }
+        describePower(ctx.getSource(), power);
+        return 1;
+    }
+
+    private void describePower(ServerPlayer player, Power power) {
+        player.sendSystemMessage(Component.literal(description(power)));
+    }
+
+    private void describePower(CommandSourceStack source, Power power) {
+        source.sendSuccess(() -> Component.literal(description(power)), false);
+    }
+
+    private String description(Power power) {
+        StringBuilder sb = new StringBuilder("\u00a76\u00a7l" + power.name());
+        sb.append("\n\u00a7a+ ").append(power.upside());
+        sb.append("\n\u00a7c- ").append(power.downside());
+        Body body = bodies.get(power.id());
+        if (body != null) sb.append("\n\u00a7b~ Body: ").append(body.text());
+        String passive = passives.get(power.id());
+        if (passive != null) sb.append("\n\u00a7d* Passive: ").append(passive);
+        Ability ability = abilities.get(power.id());
+        if (ability != null) sb.append("\n\u00a7e! /ability: ").append(ability.text());
+        Ultimate ult = ultimates.get(power.id());
+        if (ult != null) sb.append("\n\u00a7c!! /ultimate: ").append(ult.text());
+        return sb.toString();
+    }
+
+    private int showCooldowns(CommandContext<CommandSourceStack> ctx) throws CommandSyntaxException {
+        UUID id = ctx.getSource().getPlayerOrException().getUUID();
+        String text = "\u00a7eAbility: " + timeLeft(nextUse.get(id))
+                + "\n\u00a7cUltimate: " + timeLeft(ultNextUse.get(id));
+        ctx.getSource().sendSuccess(() -> Component.literal(text), false);
+        return 1;
+    }
+
+    private static String timeLeft(Long readyAt) {
+        long left = readyAt == null ? 0L : (readyAt - System.currentTimeMillis() + 999) / 1000;
+        if (left <= 0) return "ready";
+        return (left / 60) + "m " + (left % 60) + "s";
+    }
+
+    /** The five highest-level players who are online. */
+    private int showTop(CommandContext<CommandSourceStack> ctx) {
+        List<ServerPlayer> online = new ArrayList<>(ctx.getSource().getServer().getPlayerList().getPlayers());
+        online.removeIf(p -> !states.containsKey(p.getUUID()));
+        online.sort((a, b) -> Integer.compare(states.get(b.getUUID()).xp, states.get(a.getUUID()).xp));
+        StringBuilder sb = new StringBuilder("\u00a76Top powers online:");
+        for (int i = 0; i < Math.min(5, online.size()); i++) {
+            ServerPlayer p = online.get(i);
+            State state = states.get(p.getUUID());
+            Power power = powers.get(state.powerId);
+            if (power == null) continue;
+            sb.append("\n\u00a7e").append(i + 1).append(". ").append(p.getName().getString())
+                    .append(" \u00a77- ").append(power.name()).append(", level ").append(state.level);
+        }
+        ctx.getSource().sendSuccess(() -> Component.literal(sb.toString()), false);
         return 1;
     }
 
@@ -1282,6 +1411,7 @@ public class RandomPowersMod implements ModInitializer {
         theme("yandere",     ParticleTypes.HEART,           ParticleTypes.CRIMSON_SPORE,    SoundEvents.VEX_CHARGE,             1.2F, SoundEvents.GHAST_SCREAM);
         theme("tsundere",    ParticleTypes.ANGRY_VILLAGER,  ParticleTypes.HEART,            SoundEvents.PLAYER_ATTACK_KNOCKBACK, 1.4F, SoundEvents.UI_TOAST_CHALLENGE_COMPLETE);
         theme("sukuna",      ParticleTypes.SWEEP_ATTACK,    ParticleTypes.DAMAGE_INDICATOR, SoundEvents.PLAYER_ATTACK_SWEEP,    0.6F, SoundEvents.WITHER_SPAWN);
+        theme("engineer",    ParticleTypes.CRIT,            ParticleTypes.ELECTRIC_SPARK,   SoundEvents.ANVIL_LAND,             1.4F, SoundEvents.BEACON_ACTIVATE);
         theme("saitama",     ParticleTypes.CRIT,            ParticleTypes.POOF,             SoundEvents.PLAYER_ATTACK_KNOCKBACK, 0.7F, SoundEvents.WARDEN_SONIC_BOOM);
     }
 
@@ -1414,7 +1544,7 @@ public class RandomPowersMod implements ModInitializer {
         }
         Ability ability = abilities.get(power.id());
         if (ability != null) {
-            player.sendSystemMessage(Component.literal("\u00a7e! /ability (" + ability.cooldownSeconds()
+            player.sendSystemMessage(Component.literal("\u00a7e! /ability (" + abilitySeconds(power.id(), ability)
                     + "s cooldown): " + ability.text()));
         }
         if (power.id().equals("gojo")) {
@@ -1425,7 +1555,7 @@ public class RandomPowersMod implements ModInitializer {
         }
         Ultimate ultimate = ultimates.get(power.id());
         if (ultimate != null) {
-            player.sendSystemMessage(Component.literal("\u00a7c!! /ultimate (" + ultimate.cooldownSeconds() / 60
+            player.sendSystemMessage(Component.literal("\u00a7c!! /ultimate (" + ultimateSeconds(power.id(), ultimate) / 60
                     + " min cooldown): " + ultimate.text()));
         }
     }
@@ -1433,10 +1563,10 @@ public class RandomPowersMod implements ModInitializer {
     private static void apply(ServerPlayer player, Power power) {
         // ambient=true, visible=false: no particles or HUD clutter
         for (Holder<MobEffect> effect : power.buffs()) {
-            player.addEffect(new MobEffectInstance(effect, 20 * 15, power.buffAmp(), true, false));
+            player.addEffect(new MobEffectInstance(effect, 20 * 20, power.buffAmp(), true, false));
         }
         for (Holder<MobEffect> effect : power.debuffs()) {
-            player.addEffect(new MobEffectInstance(effect, 20 * 15, power.debuffAmp(), true, false));
+            player.addEffect(new MobEffectInstance(effect, 20 * 20, power.debuffAmp(), true, false));
         }
     }
 
@@ -1446,6 +1576,8 @@ public class RandomPowersMod implements ModInitializer {
         if (old.id().equals("ghost")) revokeFlight(player);
         if (old.id().equals("timelord")) history.remove(player.getUUID());
         redNextUse.remove(player.getUUID());
+        pendingEnd.remove(player.getUUID());
+        turrets.remove(player.getUUID());
         domains.remove(player.getUUID());
         domainNextUse.remove(player.getUUID());
         burnoutUntil.remove(player.getUUID());
@@ -1507,8 +1639,13 @@ public class RandomPowersMod implements ModInitializer {
             props.setProperty(entry.getKey().toString(),
                     entry.getValue().powerId + "," + entry.getValue().level + "," + entry.getValue().xp);
         }
-        try (Writer writer = Files.newBufferedWriter(saveFile)) {
-            props.store(writer, "Random Powers: player uuid = power id, level, xp");
+        // Write to a temporary file first, so a crash mid-save can't wipe everyone's powers.
+        Path temp = saveFile.resolveSibling(saveFile.getFileName() + ".tmp");
+        try {
+            try (Writer writer = Files.newBufferedWriter(temp)) {
+                props.store(writer, "Random Powers: player uuid = power id, level, xp");
+            }
+            Files.move(temp, saveFile, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
         } catch (IOException e) {
             System.err.println("[random_powers] Could not save " + saveFile + ": " + e);
         }
@@ -1520,9 +1657,17 @@ public class RandomPowersMod implements ModInitializer {
         ambientFx(player, power);
         switch (power.id()) {
             case "yandere" -> yanderePassive(player);
+            case "engineer" -> {
+                for (Turret t : turrets.getOrDefault(player.getUUID(), List.of())) {
+                    if (t.level == player.level() && player.position().distanceToSqr(t.pos) <= 36.0) {
+                        fx(player, MobEffects.RESISTANCE, 3, 1);
+                        break;
+                    }
+                }
+            }
             case "tsundere" -> {
                 // Dere-dere: hurt players close to you get quietly healed.
-                for (LivingEntity e : nearby(player, 8.0)) {
+                for (LivingEntity e : everyone(player, 8.0)) {
                     if (e instanceof ServerPlayer ally && ally.getHealth() < ally.getMaxHealth() / 2.0F) {
                         fx(ally, MobEffects.REGENERATION, 3, 0);
                         heartsAround(ally);
@@ -1559,7 +1704,7 @@ public class RandomPowersMod implements ModInitializer {
                 if (player.getHealth() < player.getMaxHealth() / 2.0F) fx(player, MobEffects.RESISTANCE, 4, 1);
             }
             case "angel" -> {
-                for (LivingEntity e : nearby(player, 6.0)) {
+                for (LivingEntity e : everyone(player, 6.0)) {
                     if (e instanceof ServerPlayer) fx(e, MobEffects.REGENERATION, 3, 0);
                 }
             }
@@ -1660,7 +1805,14 @@ public class RandomPowersMod implements ModInitializer {
         entity.addEffect(new MobEffectInstance(effect, seconds * 20, amplifier));
     }
 
-    private static List<LivingEntity> nearby(ServerPlayer player, double radius) {
+    private List<LivingEntity> nearby(ServerPlayer player, double radius) {
+        List<LivingEntity> result = everyone(player, radius);
+        result.removeIf(e -> isFriend(player, e));
+        return result;
+    }
+
+    /** Everything around the player, friends included. Used by healing effects. */
+    private static List<LivingEntity> everyone(ServerPlayer player, double radius) {
         List<LivingEntity> result = new ArrayList<>();
         for (LivingEntity e : player.level().getEntitiesOfClass(LivingEntity.class, player.getBoundingBox().inflate(radius))) {
             if (e != player) result.add(e);
@@ -1904,6 +2056,431 @@ public class RandomPowersMod implements ModInitializer {
         if (s.health() > p.getHealth()) p.setHealth(Math.min(s.health(), p.getMaxHealth()));
         fx(p, MobEffects.SLOW_FALLING, 3, 0);
         return true;
+    }
+
+    // ============================================================ SETTINGS
+
+    private final Properties settings = new Properties();
+
+    private int abilitySeconds(String id, Ability ability) {
+        double base = setting("cooldown.ability." + id, ability.cooldownSeconds(), 1, 3600);
+        return (int) Math.round(base * setting("ability_cooldown_multiplier", 1.0, 0.1, 10));
+    }
+
+    private int ultimateSeconds(String id, Ultimate ultimate) {
+        double base = setting("cooldown.ultimate." + id, ultimate.cooldownSeconds(), 5, 7200);
+        return (int) Math.round(base * setting("ultimate_cooldown_multiplier", 1.0, 0.1, 10));
+    }
+
+    /** A number from the settings file, kept between min and max. Bad or missing values use the default. */
+    private double setting(String key, double fallback, double min, double max) {
+        String text = settings.getProperty(key);
+        if (text == null) return fallback;
+        try {
+            double value = Double.parseDouble(text.trim());
+            return Double.isNaN(value) ? fallback : Math.max(min, Math.min(max, value));
+        } catch (NumberFormatException e) {
+            System.err.println("[random_powers] Not a number for " + key + ": " + text);
+            return fallback;
+        }
+    }
+
+    private void loadSettings() {
+        Path file = FabricLoader.getInstance().getConfigDir().resolve("random_powers_settings.properties");
+        if (!Files.exists(file)) writeDefaultSettings(file);
+        settings.clear();
+        try (Reader reader = Files.newBufferedReader(file)) {
+            settings.load(reader);
+        } catch (IOException e) {
+            System.err.println("[random_powers] Could not read " + file + ": " + e);
+        }
+        TURRET_DAMAGE = (float) setting("turret_damage", 4.0, 0, 20);
+        TURRET_RANGE = setting("turret_range", 12.0, 1, 32);
+        WORLD_EFFECTS = !"false".equalsIgnoreCase(settings.getProperty("world_effects", "true").trim());
+        for (int i = 0; i < EPIC_IDS.length; i++) {
+            EPIC_CHANCE[i] = (int) setting("chance." + EPIC_IDS[i], 1, 0, 100);
+        }
+        int[] rareDefaults = {3, 2, 3};
+        for (int i = 0; i < RARE_IDS.length; i++) {
+            RARE_CHANCE[i] = (int) setting("chance." + RARE_IDS[i], rareDefaults[i], 0, 100);
+        }
+    }
+
+    private void writeDefaultSettings(Path file) {
+        List<String> lines = new ArrayList<>();
+        lines.add("# Random Powers settings. After editing, run /power reload.");
+        lines.add("# Multipliers: 2.0 doubles every cooldown, 0.5 halves it.");
+        lines.add("ability_cooldown_multiplier=1.0");
+        lines.add("ultimate_cooldown_multiplier=1.0");
+        lines.add("# Turret damage is in health points (2 = one heart).");
+        lines.add("turret_damage=4.0");
+        lines.add("turret_range=12.0");
+        lines.add("# false turns off block-changing effects such as freezing and lightning.");
+        lines.add("world_effects=true");
+        lines.add("# Percent chance to roll each rare or epic power.");
+        for (String id : EPIC_IDS) lines.add("chance." + id + "=1");
+        int[] rareDefaults = {3, 2, 3};
+        for (int i = 0; i < RARE_IDS.length; i++) lines.add("chance." + RARE_IDS[i] + "=" + rareDefaults[i]);
+        lines.add("# Cooldowns in seconds for each power.");
+        for (String id : powers.keySet()) {
+            Ability ability = abilities.get(id);
+            if (ability != null) lines.add("cooldown.ability." + id + "=" + ability.cooldownSeconds());
+            Ultimate ultimate = ultimates.get(id);
+            if (ultimate != null) lines.add("cooldown.ultimate." + id + "=" + ultimate.cooldownSeconds());
+        }
+        try {
+            Files.write(file, lines);
+        } catch (IOException e) {
+            System.err.println("[random_powers] Could not write " + file + ": " + e);
+        }
+    }
+
+    // ============================================================ FRIENDS AND STATS
+
+    private static final class Stats {
+        int kills;
+        int deaths;
+        int abilities;
+        int ultimates;
+    }
+
+    /** Owner -> players the owner's area attacks and turrets leave alone. */
+    private final Map<UUID, Set<UUID>> trusted = new HashMap<>();
+    private final Map<UUID, Stats> stats = new HashMap<>();
+    private boolean playersDirty = false;
+
+    private boolean isFriend(ServerPlayer owner, LivingEntity other) {
+        return owner != null && other instanceof ServerPlayer
+                && trusted.getOrDefault(owner.getUUID(), Set.of()).contains(other.getUUID());
+    }
+
+    private Stats statsOf(UUID id) {
+        return stats.computeIfAbsent(id, k -> new Stats());
+    }
+
+    private void registerStats() {
+        ServerLivingEntityEvents.AFTER_DEATH.register((entity, source) -> {
+            if (entity instanceof ServerPlayer victim) {
+                statsOf(victim.getUUID()).deaths++;
+                playersDirty = true;
+            }
+            if (source.getEntity() instanceof ServerPlayer killer && killer != entity) {
+                statsOf(killer.getUUID()).kills++;
+                playersDirty = true;
+            }
+        });
+    }
+
+    private int showStats(CommandContext<CommandSourceStack> ctx) throws CommandSyntaxException {
+        Stats mine = statsOf(ctx.getSource().getPlayerOrException().getUUID());
+        String text = "\u00a76Your stats:\n\u00a77Kills: \u00a7e" + mine.kills
+                + "\n\u00a77Deaths: \u00a7e" + mine.deaths
+                + "\n\u00a77Abilities used: \u00a7e" + mine.abilities
+                + "\n\u00a77Ultimates used: \u00a7e" + mine.ultimates;
+        ctx.getSource().sendSuccess(() -> Component.literal(text), false);
+        return 1;
+    }
+
+    private int setTrust(CommandContext<CommandSourceStack> ctx, ServerPlayer friend, boolean add)
+            throws CommandSyntaxException {
+        ServerPlayer p = ctx.getSource().getPlayerOrException();
+        if (p == friend) {
+            ctx.getSource().sendFailure(Component.literal("Your own attacks already skip you."));
+            return 0;
+        }
+        Set<UUID> mine = trusted.computeIfAbsent(p.getUUID(), k -> new HashSet<>());
+        if (add) mine.add(friend.getUUID());
+        else mine.remove(friend.getUUID());
+        playersDirty = true;
+        String name = friend.getName().getString();
+        ctx.getSource().sendSuccess(() -> Component.literal(add
+                ? "Your area attacks and turrets will now skip " + name + "."
+                : "You no longer trust " + name + "."), false);
+        return 1;
+    }
+
+    private int showTrusted(CommandContext<CommandSourceStack> ctx) throws CommandSyntaxException {
+        ServerPlayer p = ctx.getSource().getPlayerOrException();
+        Set<UUID> mine = trusted.getOrDefault(p.getUUID(), Set.of());
+        List<String> names = new ArrayList<>();
+        for (UUID id : mine) {
+            ServerPlayer friend = ctx.getSource().getServer().getPlayerList().getPlayer(id);
+            names.add(friend == null ? "(offline player)" : friend.getName().getString());
+        }
+        String text = names.isEmpty() ? "You haven't trusted anyone yet." : "You trust: " + String.join(", ", names);
+        ctx.getSource().sendSuccess(() -> Component.literal(text), false);
+        return 1;
+    }
+
+    private Path playerDataFile() {
+        return FabricLoader.getInstance().getConfigDir().resolve("random_powers_players.properties");
+    }
+
+    private void loadPlayerData() {
+        Path file = playerDataFile();
+        if (!Files.exists(file)) return;
+        Properties props = new Properties();
+        try (Reader reader = Files.newBufferedReader(file)) {
+            props.load(reader);
+        } catch (IOException e) {
+            System.err.println("[random_powers] Could not read " + file + ": " + e);
+            return;
+        }
+        for (String key : props.stringPropertyNames()) {
+            try {
+                String value = props.getProperty(key);
+                if (key.startsWith("trust.")) {
+                    Set<UUID> friends = new HashSet<>();
+                    for (String part : value.split(",")) {
+                        if (!part.isBlank()) friends.add(UUID.fromString(part.trim()));
+                    }
+                    trusted.put(UUID.fromString(key.substring(6)), friends);
+                } else if (key.startsWith("stats.")) {
+                    String[] parts = value.split(",");
+                    if (parts.length < 4) continue;
+                    Stats loaded = statsOf(UUID.fromString(key.substring(6)));
+                    loaded.kills = Integer.parseInt(parts[0]);
+                    loaded.deaths = Integer.parseInt(parts[1]);
+                    loaded.abilities = Integer.parseInt(parts[2]);
+                    loaded.ultimates = Integer.parseInt(parts[3]);
+                }
+            } catch (IllegalArgumentException e) {
+                System.err.println("[random_powers] Skipping bad player entry: " + key);
+            }
+        }
+    }
+
+    private void savePlayerData() {
+        Properties props = new Properties();
+        trusted.forEach((owner, friends) -> {
+            List<String> ids = new ArrayList<>();
+            for (UUID friend : friends) ids.add(friend.toString());
+            props.setProperty("trust." + owner, String.join(",", ids));
+        });
+        stats.forEach((id, st) -> props.setProperty("stats." + id,
+                st.kills + "," + st.deaths + "," + st.abilities + "," + st.ultimates));
+        Path file = playerDataFile();
+        Path temp = file.resolveSibling(file.getFileName() + ".tmp");
+        try {
+            try (Writer writer = Files.newBufferedWriter(temp)) {
+                props.store(writer, "Random Powers: friends and stats");
+            }
+            Files.move(temp, file, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        } catch (IOException e) {
+            System.err.println("[random_powers] Could not save " + file + ": " + e);
+        }
+    }
+
+    // ============================================================ COOLDOWN DISPLAY
+
+    /** Shows running cooldowns above the hotbar. Nothing is shown when everything is ready. */
+    private void showTimers(ServerPlayer p) {
+        List<String> parts = new ArrayList<>();
+        addTimer(parts, "\u00a7eAbility ", nextUse.get(p.getUUID()));
+        addTimer(parts, "\u00a74Red ", redNextUse.get(p.getUUID()));
+        addTimer(parts, "\u00a7cUltimate ", ultNextUse.get(p.getUUID()));
+        if (parts.isEmpty()) return;
+        p.connection.send(new net.minecraft.network.protocol.game.ClientboundSetActionBarTextPacket(
+                Component.literal(String.join(" \u00a78| ", parts))));
+    }
+
+    private static void addTimer(List<String> parts, String label, Long readyAt) {
+        if (readyAt != null && readyAt > System.currentTimeMillis()) parts.add(label + timeLeft(readyAt));
+    }
+
+    // ============================================================ POWER MENU
+
+    private static final int MENU_SIZE = 54;
+
+    /** A chest screen where nothing can be taken. Clicking an icon reports its slot instead. */
+    private static final class PowerMenu extends net.minecraft.world.inventory.ChestMenu {
+        private long lastClick = 0L;
+
+        PowerMenu(int containerId, net.minecraft.world.entity.player.Inventory inventory,
+                  net.minecraft.world.SimpleContainer icons, IntConsumer onClick) {
+            super(net.minecraft.world.inventory.MenuType.GENERIC_9x6, containerId, inventory, icons, 6);
+            for (int i = 0; i < MENU_SIZE; i++) {
+                final int index = i;
+                net.minecraft.world.inventory.Slot old = slots.get(i);
+                net.minecraft.world.inventory.Slot locked = new net.minecraft.world.inventory.Slot(
+                        old.container, old.getContainerSlot(), old.x, old.y) {
+                    @Override
+                    public boolean mayPlace(ItemStack stack) {
+                        return false;
+                    }
+
+                    @Override
+                    public boolean mayPickup(net.minecraft.world.entity.player.Player player) {
+                        long now = System.currentTimeMillis();
+                        if (now - lastClick > 300) {
+                            lastClick = now;
+                            onClick.accept(index);
+                        }
+                        return false;
+                    }
+                };
+                locked.index = i;
+                slots.set(i, locked);
+            }
+        }
+
+        @Override
+        public ItemStack quickMoveStack(net.minecraft.world.entity.player.Player player, int slot) {
+            return ItemStack.EMPTY;
+        }
+    }
+
+    private int openPowerMenu(CommandContext<CommandSourceStack> ctx) throws CommandSyntaxException {
+        ServerPlayer p = ctx.getSource().getPlayerOrException();
+        List<Power> shown = new ArrayList<>(powers.values());
+        net.minecraft.world.SimpleContainer icons = new net.minecraft.world.SimpleContainer(MENU_SIZE);
+        for (int i = 0; i < Math.min(MENU_SIZE, shown.size()); i++) {
+            Power power = shown.get(i);
+            ItemStack icon = new ItemStack(isEpic(power.id()) ? Items.NETHER_STAR
+                    : isRare(power.id()) ? Items.DIAMOND : Items.PAPER);
+            icon.set(net.minecraft.core.component.DataComponents.CUSTOM_NAME,
+                    Component.literal("\u00a7e" + power.name()));
+            icons.setItem(i, icon);
+        }
+        p.openMenu(new net.minecraft.world.SimpleMenuProvider(
+                (containerId, inventory, player) -> new PowerMenu(containerId, inventory, icons, slot -> {
+                    if (slot < shown.size()) describePower(p, shown.get(slot));
+                }),
+                Component.literal("Powers: click one to read about it")));
+        return 1;
+    }
+
+    // ============================================================ ENGINEER
+
+    private static float TURRET_DAMAGE = 4.0F;
+    private static double TURRET_RANGE = 12.0;
+
+    private static final class Turret {
+        final ServerLevel level;
+        final Vec3 pos;
+        int ticksLeft;
+        int age;
+
+        Turret(ServerLevel level, Vec3 pos, int seconds, int fireOffset) {
+            this.level = level;
+            this.pos = pos;
+            this.ticksLeft = seconds * 20;
+            this.age = fireOffset;
+        }
+    }
+
+    /** Engineer: each owner's active turrets. Kept in memory only. */
+    private final Map<UUID, List<Turret>> turrets = new HashMap<>();
+
+    private void registerEngineer() {
+        add("Engineer", "You mine fast and build turrets that fight for you. Standing near one protects you.",
+                List.of(MobEffects.HASTE), 0,
+                "You're fragile away from your turret.", List.of(), 0);
+        body("engineer", "Soft from too long at the workbench: two hearts fewer.",
+                mod("health", Attributes.MAX_HEALTH, ADD, -4));
+        passive("engineer", "Home Base: within 6 blocks of your turret you get Resistance II.");
+        ability("engineer", "Deploy Turret: places a turret where you stand for 20 seconds. It shoots monsters and players within 12 blocks.", 30, (p, server) -> {
+            List<Turret> mine = new ArrayList<>();
+            mine.add(new Turret((ServerLevel) p.level(), p.position(), 20, 0));
+            turrets.put(p.getUUID(), mine);
+            mine.forEach(this::deployFx);
+        });
+        ultimate("engineer", "Turret Array: places three turrets around you for 15 seconds.", 300, (p, server) -> {
+            List<Turret> mine = new ArrayList<>();
+            for (int i = 0; i < 3; i++) {
+                double a = TAU * i / 3;
+                mine.add(new Turret((ServerLevel) p.level(),
+                        p.position().add(Math.cos(a) * 3.0, 0.0, Math.sin(a) * 3.0), 15, i * 7));
+            }
+            turrets.put(p.getUUID(), mine);
+            mine.forEach(this::deployFx);
+        });
+        ServerTickEvents.END_SERVER_TICK.register(this::tickTurrets);
+    }
+
+    private void tickTurrets(MinecraftServer server) {
+        for (UUID id : new ArrayList<>(turrets.keySet())) {
+            ServerPlayer owner = server.getPlayerList().getPlayer(id);
+            if (owner == null || !owner.isAlive() || !powerIdOf(owner).equals("engineer")) {
+                turrets.remove(id);
+                continue;
+            }
+            List<Turret> mine = turrets.get(id);
+            for (Turret t : new ArrayList<>(mine)) {
+                if (--t.ticksLeft <= 0) {
+                    mine.remove(t);
+                    powerDownFx(t);
+                    owner.sendSystemMessage(Component.literal("\u00a77Your turret powered down."));
+                    continue;
+                }
+                t.age++;
+                if (t.age % 4 == 0) {
+                    // The post, plus a head with two arms that spin around it.
+                    for (double h = 0.1; h <= 1.0; h += 0.3) dot(t.level, ParticleTypes.CRIT, t.pos.x, t.pos.y + h, t.pos.z);
+                    double spin = t.age * 0.15;
+                    for (int arm = 0; arm < 2; arm++) {
+                        double a = spin + Math.PI * arm;
+                        dot(t.level, ParticleTypes.ELECTRIC_SPARK,
+                                t.pos.x + Math.cos(a) * 0.5, t.pos.y + 1.2, t.pos.z + Math.sin(a) * 0.5);
+                    }
+                }
+                if (t.age % 40 == 10) sound(t.level, t.pos.x, t.pos.y, t.pos.z, SoundEvents.AMETHYST_BLOCK_CHIME, 0.3F, 0.6F);
+                if (t.ticksLeft == 60) sound(t.level, t.pos.x, t.pos.y, t.pos.z, SoundEvents.BEACON_POWER_SELECT, 0.6F, 1.8F);
+                if (t.age % 20 == 0) fireTurret(owner, t);
+            }
+            if (mine.isEmpty()) turrets.remove(id);
+        }
+    }
+
+    /** Shoots the closest monster or player that the turret can see. Never the owner. */
+    private void fireTurret(ServerPlayer owner, Turret t) {
+        Vec3 muzzle = t.pos.add(0.0, 1.2, 0.0);
+        LivingEntity best = null;
+        double bestDist = TURRET_RANGE * TURRET_RANGE;
+        for (LivingEntity e : t.level.getEntitiesOfClass(LivingEntity.class,
+                new net.minecraft.world.phys.AABB(BlockPos.containing(muzzle)).inflate(TURRET_RANGE))) {
+            if (e == owner || !e.isAlive() || isFriend(owner, e)) continue;
+            if (!(e instanceof net.minecraft.world.entity.monster.Enemy) && !(e instanceof ServerPlayer)) continue;
+            if (e instanceof ServerPlayer other && (other.isCreative() || other.isSpectator())) continue;
+            double dist = mid(e).distanceToSqr(muzzle);
+            if (dist > bestDist) continue;
+            net.minecraft.world.phys.HitResult wall = t.level.clip(new net.minecraft.world.level.ClipContext(
+                    muzzle, mid(e), net.minecraft.world.level.ClipContext.Block.COLLIDER,
+                    net.minecraft.world.level.ClipContext.Fluid.NONE, owner));
+            if (wall.getType() != net.minecraft.world.phys.HitResult.Type.MISS) continue;
+            best = e;
+            bestDist = dist;
+        }
+        if (best == null) return;
+        // A bolt that flies to the target over 4 ticks, with a muzzle flash and an impact burst.
+        ServerLevel level = t.level;
+        Vec3 hit = mid(best);
+        Vec3 path = hit.subtract(muzzle);
+        burst(level, ParticleTypes.SMOKE, muzzle.x, muzzle.y, muzzle.z, 5, 0.1, 0.02);
+        animate(4, tick -> {
+            line(level, ParticleTypes.CRIT, muzzle.add(path.scale(tick / 4.0)), muzzle.add(path.scale((tick + 1) / 4.0)), 0.3);
+            if (tick == 3) {
+                burst(level, ParticleTypes.ENCHANTED_HIT, hit.x, hit.y, hit.z, 10, 0.2, 0.1);
+                sound(level, hit.x, hit.y, hit.z, SoundEvents.PLAYER_ATTACK_CRIT, 0.6F, 1.5F);
+            }
+        });
+        sound(t.level, t.pos.x, t.pos.y, t.pos.z, SoundEvents.ARROW_SHOOT, 0.6F, 1.4F);
+        best.hurtServer(t.level, t.level.damageSources().indirectMagic(owner, owner), TURRET_DAMAGE);
+    }
+
+    /** The turret assembles from the ground up while a ring closes in around it. */
+    private void deployFx(Turret t) {
+        sound(t.level, t.pos.x, t.pos.y, t.pos.z, SoundEvents.ANVIL_LAND, 0.5F, 1.8F);
+        animate(12, tick -> {
+            ring(t.level, ParticleTypes.ELECTRIC_SPARK, t.pos.x, t.pos.y + 0.1, t.pos.z, 2.0 - tick * 0.15, 20);
+            dot(t.level, ParticleTypes.END_ROD, t.pos.x, t.pos.y + tick * 0.1, t.pos.z);
+            if (tick % 4 == 3) sound(t.level, t.pos.x, t.pos.y, t.pos.z, SoundEvents.EXPERIENCE_ORB_PICKUP, 0.5F, 0.8F + tick * 0.08F);
+        });
+    }
+
+    private void powerDownFx(Turret t) {
+        sound(t.level, t.pos.x, t.pos.y, t.pos.z, SoundEvents.BEACON_DEACTIVATE, 0.7F, 1.6F);
+        burst(t.level, ParticleTypes.LARGE_SMOKE, t.pos.x, t.pos.y + 0.8, t.pos.z, 15, 0.3, 0.02);
     }
 
     private void registerNewPowers() {
@@ -2355,7 +2932,7 @@ public class RandomPowersMod implements ModInitializer {
             }
             // Blast whatever it touches, once each.
             for (LivingEntity e : livingNear(level, c, 3.0)) {
-                if (e == p || !shot.hit.add(e.getUUID())) continue;
+                if (e == p || isFriend(p, e) || !shot.hit.add(e.getUUID())) continue;
                 e.addEffect(new MobEffectInstance(MobEffects.INSTANT_DAMAGE, 1, 0));
                 fx(e, MobEffects.WEAKNESS, 5, 1);
                 shove(level, e, shot.dir, 8.0);
@@ -2393,7 +2970,7 @@ public class RandomPowersMod implements ModInitializer {
         });
         blastBlocks(level, at, radius, 100.0F, false, Integer.MIN_VALUE);
         for (LivingEntity e : livingNear(level, at, 14.0)) {
-            if (e == p) continue;
+            if (e == p || isFriend(p, e)) continue;
             e.addEffect(new MobEffectInstance(MobEffects.INSTANT_DAMAGE, 1, 1));
             fx(e, MobEffects.WEAKNESS, 6, 1);
             fx(e, MobEffects.SLOWNESS, 4, 1);
@@ -2621,7 +3198,7 @@ public class RandomPowersMod implements ModInitializer {
     private void domainPulse(ServerPlayer owner, Domain d) {
         d.guarding.clear();
         for (LivingEntity e : livingNear(d.level, d.center, d.radius())) {
-            if (e == owner || e.isSpectator()) continue;
+            if (e == owner || e.isSpectator() || isFriend(owner, e)) continue;
             if (useSimpleDomain(d, e)) continue;
             Vec3 m = mid(e);
             if (d.isVoid()) {
@@ -2881,7 +3458,7 @@ public class RandomPowersMod implements ModInitializer {
         int bonus = st.level >= 5 ? 2 : (st.level >= 3 ? 1 : 0);
         if (bonus == 0) return;
         for (Holder<MobEffect> effect : power.buffs()) {
-            p.addEffect(new MobEffectInstance(effect, 20 * 15, power.buffAmp() + bonus, true, false));
+            p.addEffect(new MobEffectInstance(effect, 20 * 20, power.buffAmp() + bonus, true, false));
         }
     }
 
@@ -2952,12 +3529,13 @@ public class RandomPowersMod implements ModInitializer {
     /** /ability tether: appear right beside your Darling. */
     private int useTether(CommandContext<CommandSourceStack> ctx) throws CommandSyntaxException {
         ServerPlayer p = ctx.getSource().getPlayerOrException();
+        if (burnedOut(p)) return 0;
         if (!powerIdOf(p).equals("yandere")) {
             ctx.getSource().sendFailure(Component.literal("Only the Yandere can do that."));
             return 0;
         }
         ServerPlayer darling = darlingOf(p);
-        if (darling == null || darling == p) {
+        if (darling == null || darling == p || !darling.isAlive() || darling.isSpectator()) {
             ctx.getSource().sendFailure(Component.literal("You haven't chosen a Darling yet. Use /ability first."));
             return 0;
         }
@@ -2972,7 +3550,7 @@ public class RandomPowersMod implements ModInitializer {
         tetherNextUse.put(p.getUUID(), now + cooldownMillis(p, 60));
         ServerLevel tetherFrom = (ServerLevel) p.level();
         Vec3 tetherStart = p.position();
-        p.teleportTo((ServerLevel) darling.level(), darling.getX() + 1.0, darling.getY(), darling.getZ(),
+        p.teleportTo((ServerLevel) darling.level(), darling.getX(), darling.getY(), darling.getZ(),
                 Set.of(), p.getYRot(), p.getXRot(), true);
         fx(darling, MobEffects.SLOWNESS, 2, 2);
         teleportFx(tetherFrom, tetherStart, p, "yandere");
@@ -3167,7 +3745,7 @@ public class RandomPowersMod implements ModInitializer {
     // ------------------------------------------------------- world effects
 
     /** Set this to false to stop every ability from changing blocks. */
-    private static final boolean WORLD_EFFECTS = true;
+    private static boolean WORLD_EFFECTS = true;
     private static final int MAX_BLOCKS = 3000;
 
     /** Never touches air, fluids, chests/furnaces/signs (block entities) or unbreakable blocks like bedrock. */
@@ -3440,7 +4018,7 @@ public class RandomPowersMod implements ModInitializer {
             p.sendSystemMessage(Component.literal("\u00a7d\u00a7lB-BAKA! \u00a7r\u00a77Stay away from me!"));
         });
         ultimate("tsundere", "It's Not Like I Like You!: every player within 12 blocks is healed 5 hearts and gets Regeneration III and Resistance II for 10 seconds, while every mob within 12 blocks takes Instant Damage II and gets Weakness III and Slowness III for 8 seconds. You get Strength IV, Speed III, Resistance II and Regeneration II for 15 seconds.", 300, (p, server) -> {
-            for (LivingEntity e : nearby(p, 12.0)) {
+            for (LivingEntity e : everyone(p, 12.0)) {
                 if (e instanceof ServerPlayer ally) {
                     ally.heal(10.0F);
                     fx(ally, MobEffects.REGENERATION, 10, 2);
