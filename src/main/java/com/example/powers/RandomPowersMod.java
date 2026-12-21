@@ -169,6 +169,7 @@ public class RandomPowersMod implements ModInitializer {
         registerGojo();
         registerYandere();
         registerRarePowers();
+        registerEpicPowers();
         registerEffects();
 
         saveFile = FabricLoader.getInstance().getConfigDir().resolve("random_powers.properties");
@@ -296,6 +297,17 @@ public class RandomPowersMod implements ModInitializer {
                         fx(target, MobEffects.SLOWNESS, 2, 0);
                         if (random.nextInt(4) == 0) dismantle(sp, 4.0, 0);
                     }
+                    case "saitama" -> {
+                        ServerLevel sl = (ServerLevel) sp.level();
+                        boolean serious = random.nextInt(5) == 0;
+                        pushAway(sl, target, sp, serious ? 12.0 : 2.0);
+                        if (serious) {
+                            target.addEffect(new MobEffectInstance(MobEffects.INSTANT_DAMAGE, 1, 2));
+                            fx(target, MobEffects.SLOWNESS, 3, 2);
+                            burst(sl, ParticleTypes.EXPLOSION, target.getX(), target.getY() + 1.0, target.getZ(), 3, 0.5, 0.0);
+                            sound(sl, target.getX(), target.getY(), target.getZ(), SoundEvents.WARDEN_SONIC_BOOM, 1.0F, 1.4F);
+                        }
+                    }
                     case "hunter" -> fx(sp, MobEffects.SPEED, 3, 1);
                     case "timelord" -> {
                         fx(target, MobEffects.SLOWNESS, 4, 1);
@@ -404,6 +416,8 @@ public class RandomPowersMod implements ModInitializer {
             } else if (id.equals("sukuna")) {
                 killer.heal(6.0F);
                 fx(killer, MobEffects.STRENGTH, 5, 2);
+            } else if (id.equals("saitama")) {
+                killer.heal(4.0F);
             }
         });
 
@@ -999,7 +1013,7 @@ public class RandomPowersMod implements ModInitializer {
 
     /** Join / reroll popup: a swirl of power plus a fanfare only the player hears. */
     private void titleFx(ServerPlayer player, Power power, boolean returning) {
-        boolean special = isRare(power.id());
+        boolean special = isRare(power.id()) || isEpic(power.id());
         Theme t = themeOf(power.id());
         ServerLevel level = (ServerLevel) player.level();
         if (special) {
@@ -1268,6 +1282,7 @@ public class RandomPowersMod implements ModInitializer {
         theme("yandere",     ParticleTypes.HEART,           ParticleTypes.CRIMSON_SPORE,    SoundEvents.VEX_CHARGE,             1.2F, SoundEvents.GHAST_SCREAM);
         theme("tsundere",    ParticleTypes.ANGRY_VILLAGER,  ParticleTypes.HEART,            SoundEvents.PLAYER_ATTACK_KNOCKBACK, 1.4F, SoundEvents.UI_TOAST_CHALLENGE_COMPLETE);
         theme("sukuna",      ParticleTypes.SWEEP_ATTACK,    ParticleTypes.DAMAGE_INDICATOR, SoundEvents.PLAYER_ATTACK_SWEEP,    0.6F, SoundEvents.WITHER_SPAWN);
+        theme("saitama",     ParticleTypes.CRIT,            ParticleTypes.POOF,             SoundEvents.PLAYER_ATTACK_KNOCKBACK, 0.7F, SoundEvents.WARDEN_SONIC_BOOM);
     }
 
     // ------------------------------------------------------------ ghost armor
@@ -1329,9 +1344,20 @@ public class RandomPowersMod implements ModInitializer {
 
     // ----------------------------------------------------------- power logic
 
+    /** Epic rolls (id and percent chance). Rarer than rare, and never part of the normal pool. */
+    private static final String[] EPIC_IDS = {"sukuna", "gojo", "yandere", "saitama"};
+    private static final int[] EPIC_CHANCE = {1, 1, 1, 1};
+
     /** Rare rolls (id and percent chance). They are never part of the normal pool. */
-    private static final String[] RARE_IDS = {"dragon", "timelord", "sukuna", "tsundere"};
-    private static final int[] RARE_CHANCE = {3, 2, 2, 3};
+    private static final String[] RARE_IDS = {"dragon", "timelord", "tsundere"};
+    private static final int[] RARE_CHANCE = {3, 2, 3};
+
+    private static boolean isEpic(String id) {
+        for (String epic : EPIC_IDS) {
+            if (epic.equals(id)) return true;
+        }
+        return false;
+    }
 
     private static boolean isRare(String id) {
         for (String rare : RARE_IDS) {
@@ -1343,15 +1369,26 @@ public class RandomPowersMod implements ModInitializer {
     private Power randomPower(String exceptId) {
         int roll = random.nextInt(100);
         int edge = 0;
+        for (int i = 0; i < EPIC_IDS.length; i++) {
+            edge += EPIC_CHANCE[i];
+            if (roll >= edge) continue;
+            Power epic = powers.get(EPIC_IDS[i]);
+            if (epic != null && !EPIC_IDS[i].equals(exceptId)) return epic;
+            return normalPower(exceptId);
+        }
         for (int i = 0; i < RARE_IDS.length; i++) {
             edge += RARE_CHANCE[i];
             if (roll >= edge) continue;
             Power rare = powers.get(RARE_IDS[i]);
             if (rare != null && !RARE_IDS[i].equals(exceptId)) return rare;
-            break;
+            return normalPower(exceptId);
         }
+        return normalPower(exceptId);
+    }
+
+    private Power normalPower(String exceptId) {
         List<Power> all = new ArrayList<>(powers.values());
-        all.removeIf(p -> isRare(p.id()));
+        all.removeIf(p -> isRare(p.id()) || isEpic(p.id()));
         if (exceptId != null && all.size() > 1) all.removeIf(p -> p.id().equals(exceptId));
         return all.get(random.nextInt(all.size()));
     }
@@ -1715,8 +1752,10 @@ public class RandomPowersMod implements ModInitializer {
             fx(p, MobEffects.SPEED, 6, 3);
         });
 
-        ability("lucky_charm", "Jackpot: get a random loot item.", 60, (p, server) ->
-                giveItem(p, randomLoot()));
+        ability("lucky_charm", "Jackpot: get two random loot items.", 40, (p, server) -> {
+            giveItem(p, randomLoot());
+            giveItem(p, randomLoot());
+        });
 
         ability("cheetah", "Burst: Speed VI for 5 seconds.", 30, (p, server) ->
                 fx(p, MobEffects.SPEED, 5, 5));
@@ -1760,8 +1799,8 @@ public class RandomPowersMod implements ModInitializer {
             p.sendSystemMessage(Component.literal("\u00a76Rebirth! \u00a7eEveryone nearby was healed."));
         });
 
-        ability("merchant", "Pay Day: get 1 to 3 emeralds.", 90, (p, server) ->
-                giveItem(p, new ItemStack(Items.EMERALD, 1 + random.nextInt(3))));
+        ability("merchant", "Pay Day: get 2 to 5 emeralds.", 60, (p, server) ->
+                giveItem(p, new ItemStack(Items.EMERALD, 2 + random.nextInt(4))));
 
         ability("monk", "Inner Peace: heals you by 4 hearts and gives Regeneration II for 10 seconds.", 30, (p, server) -> {
             p.heal(8.0F);
@@ -1824,13 +1863,13 @@ public class RandomPowersMod implements ModInitializer {
             fx(p, MobEffects.STRENGTH, 8, 1);
         });
 
-        ability("jester", "Wild Card: three random good effects for 20 seconds.", 30, (p, server) -> {
+        ability("jester", "Wild Card: four random good effects for 25 seconds.", 30, (p, server) -> {
             List<Holder<MobEffect>> pool = new ArrayList<>(List.of(
                     MobEffects.SPEED, MobEffects.STRENGTH, MobEffects.JUMP_BOOST, MobEffects.RESISTANCE,
                     MobEffects.REGENERATION, MobEffects.HASTE, MobEffects.FIRE_RESISTANCE,
                     MobEffects.ABSORPTION, MobEffects.NIGHT_VISION));
             Collections.shuffle(pool, random);
-            for (int i = 0; i < 3; i++) fx(p, pool.get(i), 20, 1);
+            for (int i = 0; i < 4; i++) fx(p, pool.get(i), 25, 1);
             p.sendSystemMessage(Component.literal("\u00a7dWild Card! \u00a77Three random effects!"));
         });
 
@@ -2174,7 +2213,7 @@ public class RandomPowersMod implements ModInitializer {
     // ------------------------------------------------------------------ gojo
 
     private void registerGojo() {
-        add("Gojo", "The Strongest: Six Eyes (night vision), speed and toughness. Infinity means arrows can never touch you. You throw Blue and Red, and Hollow Purple erases everything in a line.",
+        add("Gojo", "EPIC: The Strongest: Six Eyes (night vision), speed and toughness. Infinity means arrows can never touch you. You throw Blue and Red, and Hollow Purple erases everything in a line.",
                 List.of(MobEffects.NIGHT_VISION, MobEffects.SPEED, MobEffects.RESISTANCE), 0,
                 "Cursed energy burns calories: you're always starving, and you can't be bothered to mine.",
                 List.of(MobEffects.HUNGER, MobEffects.MINING_FATIGUE), 0);
@@ -2970,7 +3009,7 @@ public class RandomPowersMod implements ModInitializer {
     }
 
     private void registerYandere() {
-        add("Yandere", "Obsessed and unstoppable when your Darling is near: Speed and Night Vision, plus a deadly devotion. Use /ability to choose your Darling and /ability tether to appear beside them.",
+        add("Yandere", "EPIC: Obsessed and unstoppable when your Darling is near: Speed and Night Vision, plus a deadly devotion. Use /ability to choose your Darling and /ability tether to appear beside them.",
                 List.of(MobEffects.SPEED, MobEffects.NIGHT_VISION), 0,
                 "Your mind is not your own: you're too obsessed to eat or focus, and you suffer terribly when your Darling is far away.",
                 List.of(MobEffects.HUNGER, MobEffects.MINING_FATIGUE), 0);
@@ -3303,6 +3342,64 @@ public class RandomPowersMod implements ModInitializer {
         return count;
     }
 
+    // ------------------------------------------------------------ epic: Saitama
+
+    private void registerEpicPowers() {
+        // Epic roll: 1%, or an operator can /power set <player> saitama
+        add("Saitama", "EPIC: The hero who punches for fun. Absurd strength and toughness, every hit shoves enemies back, and one hit in five is a SERIOUS punch.",
+                List.of(MobEffects.STRENGTH, MobEffects.SPEED, MobEffects.RESISTANCE, MobEffects.REGENERATION), 1,
+                "Hero work on a budget: you're always hungry.", List.of(MobEffects.HUNGER), 1);
+        body("saitama", "Bald, ripped and bored: loads of health, brutal hits and a bit of extra reach.",
+                mod("health", Attributes.MAX_HEALTH, ADD, 12), mod("attack", Attributes.ATTACK_DAMAGE, ADD, 5),
+                mod("attack_speed", Attributes.ATTACK_SPEED, ADD, 1.0), mod("speed", Attributes.MOVEMENT_SPEED, MULT, 0.1),
+                mod("kb", Attributes.KNOCKBACK_RESISTANCE, ADD, 0.5), mod("reach", Attributes.ENTITY_INTERACTION_RANGE, ADD, 0.5));
+        passive("saitama", "Casual Punch: every hit shoves your target 2 blocks back. One hit in five is a Serious Punch: Instant Damage III, Slowness III and a 12 block launch. Every kill heals you 2 hearts.");
+        ability("saitama", "Consecutive Normal Punches: a flurry hits everything within 8 blocks (Instant Damage II and Weakness II for 5 seconds) and launches it away, and you get Speed IV and Strength III for 6 seconds.", 25, (p, server) -> {
+            ServerLevel level = (ServerLevel) p.level();
+            for (LivingEntity e : nearby(p, 8.0)) {
+                e.addEffect(new MobEffectInstance(MobEffects.INSTANT_DAMAGE, 1, 1));
+                fx(e, MobEffects.WEAKNESS, 5, 1);
+                pushAway(level, e, p, 7.0);
+            }
+            ring(level, ParticleTypes.CRIT, p.getX(), p.getY() + 1.0, p.getZ(), 4.0, 40);
+            ring(level, ParticleTypes.POOF, p.getX(), p.getY() + 0.5, p.getZ(), 7.0, 50);
+            fx(p, MobEffects.SPEED, 6, 3);
+            fx(p, MobEffects.STRENGTH, 6, 2);
+        });
+        ultimate("saitama", "Serious Punch: a shockwave erases everything in a 40 block beam where you look (Instant Damage III, Slowness V, Weakness III and Nausea for 8 seconds) and launches it away. It tears a tunnel through the blocks, and you get Resistance III and Regeneration III for 10 seconds.", 600, (p, server) -> seriousPunch(p));
+    }
+
+    private void seriousPunch(ServerPlayer p) {
+        ServerLevel level = (ServerLevel) p.level();
+        Vec3 origin = p.getEyePosition();
+        Vec3 look = p.getLookAngle();
+        Vec3 end = origin.add(look.scale(40.0));
+        int hit = 0;
+        sound(level, p.getX(), p.getY(), p.getZ(), SoundEvents.WARDEN_SONIC_BOOM, 2.0F, 0.7F);
+        line(level, ParticleTypes.CLOUD, origin, end, 0.8);
+        line(level, ParticleTypes.CRIT, origin, end, 0.5);
+        burst(level, ParticleTypes.EXPLOSION, p.getX(), p.getY() + 1.0, p.getZ(), 6, 1.0, 0.0);
+        carve(level, origin, look, 40.0, 3.0, 100.0F, false);
+        for (LivingEntity e : nearby(p, 40.0)) {
+            Vec3 v = e.getEyePosition().subtract(origin);
+            double along = v.dot(look);
+            if (along < 0.0 || along > 40.0) continue;
+            double off = v.subtract(look.scale(along)).length();
+            if (off > 4.0) continue;
+            e.addEffect(new MobEffectInstance(MobEffects.INSTANT_DAMAGE, 1, 2));
+            fx(e, MobEffects.SLOWNESS, 8, 4);
+            fx(e, MobEffects.WEAKNESS, 8, 2);
+            fx(e, MobEffects.NAUSEA, 8, 0);
+            shove(level, e, look, 12.0);
+            hit++;
+        }
+        fx(p, MobEffects.RESISTANCE, 10, 2);
+        fx(p, MobEffects.REGENERATION, 10, 2);
+        p.sendSystemMessage(Component.literal(hit == 0
+                ? "\u00a7eSerious Punch hit nothing."
+                : "\u00a7e\u00a7lSerious Punch! \u00a7r\u00a77" + hit + (hit == 1 ? " target" : " targets") + " sent flying."));
+    }
+
     // ------------------------------------------------------- rare: Tsundere & Sukuna
 
     /** Sukuna's slashes: hurts and slows everything around you. */
@@ -3320,7 +3417,8 @@ public class RandomPowersMod implements ModInitializer {
     }
 
     private void registerRarePowers() {
-        // Rare rolls: Tsundere 3%, Sukuna 2% (see RARE_IDS). Operators can also /power set <player> tsundere|sukuna.
+        // Rare rolls: Dragon 3%, Timelord 2%, Tsundere 3%. Epic rolls: Sukuna, Gojo, Yandere and Saitama 1% each (see EPIC_IDS / RARE_IDS).
+        // Operators can also /power set <player> tsundere|sukuna|gojo|yandere|saitama.
 
         // ========================================================= TSUNDERE
         add("Tsundere", "SPECIAL: Hot-headed and fast. You hit hard, anyone who hits you gets told off, and you secretly heal hurt players near you (not that you care).",
@@ -3362,7 +3460,7 @@ public class RandomPowersMod implements ModInitializer {
         });
 
         // ============================================================ SUKUNA
-        add("Sukuna", "SPECIAL: The King of Curses. Brutally strong, tough and fast, with night-eyed menace. Every hit rends your target, and kills heal you.",
+        add("Sukuna", "EPIC: The King of Curses. Brutally strong, tough and fast, with night-eyed menace. Every hit rends your target, and kills heal you.",
                 List.of(MobEffects.STRENGTH, MobEffects.SPEED, MobEffects.RESISTANCE), 1,
                 "Mortal chores are beneath you: you're always hungry and you can't be bothered to mine.",
                 List.of(MobEffects.HUNGER, MobEffects.MINING_FATIGUE), 0);
@@ -3386,10 +3484,12 @@ public class RandomPowersMod implements ModInitializer {
 
     /** Big title in the middle of the screen showing which power you have. */
     private void showTitle(ServerPlayer player, Power power, boolean returning) {
+        boolean epic = isEpic(power.id());
         boolean special = isRare(power.id());
-        String color = special ? "\u00a7b\u00a7l" : "\u00a76\u00a7l";
+        String color = epic ? "\u00a7d\u00a7l" : special ? "\u00a7b\u00a7l" : "\u00a76\u00a7l";
         String sub;
         if (returning) sub = "\u00a7eYour power";
+        else if (epic) sub = "\u00a7a\u00a7lNEW POWER \u00a7d- EPIC!";
         else if (special) sub = "\u00a7a\u00a7lNEW POWER \u00a7b- SPECIAL!";
         else sub = "\u00a7a\u00a7lNEW POWER";
         player.connection.send(new ClientboundSetTitlesAnimationPacket(10, 80, 20));
@@ -3884,28 +3984,34 @@ public class RandomPowersMod implements ModInitializer {
     private void registerBodies() {
         body("speedster", "Slim and light on your feet.",
                 mod("speed", Attributes.MOVEMENT_SPEED, MULT, 0.25), mod("scale", Attributes.SCALE, MULT, -0.1));
-        body("kangaroo", "Strong legs: super jumps and no fall damage from short drops.",
-                mod("jump", Attributes.JUMP_STRENGTH, MULT, 0.5), mod("fall", Attributes.SAFE_FALL_DISTANCE, ADD, 5));
+        body("kangaroo", "Strong legs: super jumps, no fall damage from short drops and a mean kick.",
+                mod("jump", Attributes.JUMP_STRENGTH, MULT, 0.5), mod("fall", Attributes.SAFE_FALL_DISTANCE, ADD, 5),
+                mod("health", Attributes.MAX_HEALTH, ADD, 4), mod("attack", Attributes.ATTACK_DAMAGE, ADD, 1));
         body("tank", "Huge, heavy and hard to push around.",
                 mod("scale", Attributes.SCALE, MULT, 0.3), mod("health", Attributes.MAX_HEALTH, ADD, 10),
                 mod("armor", Attributes.ARMOR, ADD, 4), mod("kb", Attributes.KNOCKBACK_RESISTANCE, ADD, 0.5));
-        body("cat_eyes", "Small and quick like a cat, and you always land on your feet.",
+        body("cat_eyes", "Small and quick like a cat, always landing on your feet, with sharper claws and tougher bones.",
                 mod("scale", Attributes.SCALE, MULT, -0.25), mod("speed", Attributes.MOVEMENT_SPEED, MULT, 0.1),
-                mod("step", Attributes.STEP_HEIGHT, ADD, 0.4), mod("fall", Attributes.SAFE_FALL_DISTANCE, ADD, 20));
-        body("aquaman", "Built for the water.",
-                mod("water", Attributes.WATER_MOVEMENT_EFFICIENCY, ADD, 0.6), mod("oxygen", Attributes.OXYGEN_BONUS, ADD, 5));
+                mod("step", Attributes.STEP_HEIGHT, ADD, 0.4), mod("fall", Attributes.SAFE_FALL_DISTANCE, ADD, 20),
+                mod("health", Attributes.MAX_HEALTH, ADD, 4), mod("attack", Attributes.ATTACK_DAMAGE, ADD, 1.5));
+        body("aquaman", "Built for the water, and strong enough to fight on land too.",
+                mod("water", Attributes.WATER_MOVEMENT_EFFICIENCY, ADD, 0.6), mod("oxygen", Attributes.OXYGEN_BONUS, ADD, 5),
+                mod("health", Attributes.MAX_HEALTH, ADD, 4), mod("attack", Attributes.ATTACK_DAMAGE, ADD, 1.5));
         body("fire_walker", "Burning hot fists.",
-                mod("attack", Attributes.ATTACK_DAMAGE, ADD, 2));
+                mod("attack", Attributes.ATTACK_DAMAGE, ADD, 3),
+                mod("health", Attributes.MAX_HEALTH, ADD, 4));
         body("hulk", "Giant, strong and long-armed.",
                 mod("scale", Attributes.SCALE, MULT, 0.5), mod("health", Attributes.MAX_HEALTH, ADD, 6),
                 mod("attack", Attributes.ATTACK_DAMAGE, ADD, 3), mod("kb", Attributes.KNOCKBACK_RESISTANCE, ADD, 0.3),
                 mod("reach", Attributes.ENTITY_INTERACTION_RANGE, ADD, 1));
         body("wolverine", "Claws: you hit faster and harder.",
                 mod("attack", Attributes.ATTACK_DAMAGE, ADD, 2), mod("attack_speed", Attributes.ATTACK_SPEED, ADD, 1.5));
-        body("ghost", "Light as air and a bit quicker.",
-                mod("speed", Attributes.MOVEMENT_SPEED, MULT, 0.15));
-        body("lucky_charm", "Pure luck.",
-                mod("luck", Attributes.LUCK, ADD, 3));
+        body("ghost", "Light as air, a bit quicker and a little sturdier.",
+                mod("speed", Attributes.MOVEMENT_SPEED, MULT, 0.15),
+                mod("health", Attributes.MAX_HEALTH, ADD, 4));
+        body("lucky_charm", "Pure luck, and it even makes you a little tougher.",
+                mod("luck", Attributes.LUCK, ADD, 3),
+                mod("health", Attributes.MAX_HEALTH, ADD, 6), mod("attack", Attributes.ATTACK_DAMAGE, ADD, 1));
         body("cheetah", "Lean sprinter.",
                 mod("speed", Attributes.MOVEMENT_SPEED, MULT, 0.4), mod("jump", Attributes.JUMP_STRENGTH, MULT, 0.2));
         body("rabbit", "Tiny and springy.",
@@ -3920,13 +4026,15 @@ public class RandomPowersMod implements ModInitializer {
                 mod("scale", Attributes.SCALE, MULT, -0.2), mod("armor", Attributes.ARMOR, ADD, 6),
                 mod("kb", Attributes.KNOCKBACK_RESISTANCE, ADD, 0.6), mod("health", Attributes.MAX_HEALTH, ADD, 4));
         body("plant", "Tall and sturdy.",
-                mod("scale", Attributes.SCALE, MULT, 0.2), mod("health", Attributes.MAX_HEALTH, ADD, 4));
+                mod("scale", Attributes.SCALE, MULT, 0.2), mod("health", Attributes.MAX_HEALTH, ADD, 8),
+                mod("armor", Attributes.ARMOR, ADD, 2));
         body("phoenix", "Light wings: floaty jumps and soft landings.",
                 mod("gravity", Attributes.GRAVITY, MULT, -0.25), mod("jump", Attributes.JUMP_STRENGTH, MULT, 0.3),
                 mod("fall", Attributes.SAFE_FALL_DISTANCE, ADD, 10));
-        body("merchant", "Long reach for grabbing deals.",
+        body("merchant", "Long reach for grabbing deals, and a well-padded coat for bad ones.",
                 mod("block_reach", Attributes.BLOCK_INTERACTION_RANGE, ADD, 2),
-                mod("reach", Attributes.ENTITY_INTERACTION_RANGE, ADD, 1));
+                mod("reach", Attributes.ENTITY_INTERACTION_RANGE, ADD, 1),
+                mod("health", Attributes.MAX_HEALTH, ADD, 6), mod("armor", Attributes.ARMOR, ADD, 3));
         body("monk", "Fit and focused.",
                 mod("speed", Attributes.MOVEMENT_SPEED, MULT, 0.1), mod("attack", Attributes.ATTACK_DAMAGE, ADD, 1),
                 mod("health", Attributes.MAX_HEALTH, ADD, 2));
@@ -3934,8 +4042,9 @@ public class RandomPowersMod implements ModInitializer {
                 mod("speed", Attributes.MOVEMENT_SPEED, MULT, 0.1), mod("attack", Attributes.ATTACK_DAMAGE, ADD, 1),
                 mod("health", Attributes.MAX_HEALTH, ADD, 4));
         body("wizard", "Tall, frail and long-reaching with your staff.",
-                mod("scale", Attributes.SCALE, MULT, 0.1), mod("health", Attributes.MAX_HEALTH, ADD, -4),
-                mod("reach", Attributes.ENTITY_INTERACTION_RANGE, ADD, 1.5));
+                mod("scale", Attributes.SCALE, MULT, 0.1), mod("health", Attributes.MAX_HEALTH, ADD, 2),
+                mod("reach", Attributes.ENTITY_INTERACTION_RANGE, ADD, 1.5),
+                mod("attack", Attributes.ATTACK_DAMAGE, ADD, 1));
         body("spider", "Tiny with strong legs.",
                 mod("scale", Attributes.SCALE, MULT, -0.3), mod("step", Attributes.STEP_HEIGHT, ADD, 1.0),
                 mod("jump", Attributes.JUMP_STRENGTH, MULT, 0.3), mod("speed", Attributes.MOVEMENT_SPEED, MULT, 0.1));
@@ -3943,16 +4052,19 @@ public class RandomPowersMod implements ModInitializer {
                 mod("scale", Attributes.SCALE, MULT, -0.1), mod("speed", Attributes.MOVEMENT_SPEED, MULT, 0.2),
                 mod("fall", Attributes.SAFE_FALL_DISTANCE, ADD, 8), mod("attack_speed", Attributes.ATTACK_SPEED, ADD, 1));
         body("angel", "Sturdy halo and feather-light landings.",
-                mod("health", Attributes.MAX_HEALTH, ADD, 4), mod("fall", Attributes.SAFE_FALL_DISTANCE, ADD, 10),
-                mod("jump", Attributes.JUMP_STRENGTH, MULT, 0.2));
+                mod("health", Attributes.MAX_HEALTH, ADD, 8), mod("fall", Attributes.SAFE_FALL_DISTANCE, ADD, 10),
+                mod("jump", Attributes.JUMP_STRENGTH, MULT, 0.2),
+                mod("attack", Attributes.ATTACK_DAMAGE, ADD, 1.5), mod("armor", Attributes.ARMOR, ADD, 2));
         body("enderman", "Tall, long-armed and you land safely.",
                 mod("scale", Attributes.SCALE, MULT, 0.2), mod("reach", Attributes.ENTITY_INTERACTION_RANGE, ADD, 1),
-                mod("fall", Attributes.SAFE_FALL_DISTANCE, ADD, 15));
+                mod("fall", Attributes.SAFE_FALL_DISTANCE, ADD, 15),
+                mod("health", Attributes.MAX_HEALTH, ADD, 4), mod("attack", Attributes.ATTACK_DAMAGE, ADD, 1.5));
         body("zombie", "Tough rotten flesh.",
                 mod("health", Attributes.MAX_HEALTH, ADD, 6), mod("kb", Attributes.KNOCKBACK_RESISTANCE, ADD, 0.3));
-        body("jester", "Small, bouncy and quick.",
+        body("jester", "Small, bouncy and quick, and surprisingly hard to put down.",
                 mod("scale", Attributes.SCALE, MULT, -0.1), mod("jump", Attributes.JUMP_STRENGTH, MULT, 0.2),
-                mod("speed", Attributes.MOVEMENT_SPEED, MULT, 0.1));
+                mod("speed", Attributes.MOVEMENT_SPEED, MULT, 0.1),
+                mod("health", Attributes.MAX_HEALTH, ADD, 4), mod("attack", Attributes.ATTACK_DAMAGE, ADD, 1));
         body("dragon", "Enormous, armored and mighty.",
                 mod("scale", Attributes.SCALE, MULT, 0.6), mod("health", Attributes.MAX_HEALTH, ADD, 20),
                 mod("attack", Attributes.ATTACK_DAMAGE, ADD, 4), mod("armor", Attributes.ARMOR, ADD, 6),
@@ -3974,7 +4086,7 @@ public class RandomPowersMod implements ModInitializer {
                 "Your punches are weak.", List.of(MobEffects.WEAKNESS), 0);
 
         add("Kangaroo", "Huge jumps and soft landings.", List.of(MobEffects.JUMP_BOOST, MobEffects.SLOW_FALLING), 3,
-                "All that bouncing makes you starving.", List.of(MobEffects.HUNGER), 1);
+                "All that bouncing makes you starving.", List.of(MobEffects.HUNGER), 0);
 
         add("Tank", "Extra hearts and damage resistance.", List.of(MobEffects.HEALTH_BOOST, MobEffects.RESISTANCE), 2,
                 "You move like a boulder.", List.of(MobEffects.SLOWNESS), 0);
@@ -4023,7 +4135,7 @@ public class RandomPowersMod implements ModInitializer {
                 "Wings are bad at digging.", List.of(MobEffects.MINING_FATIGUE), 0);
 
         add("Merchant", "Villagers give you huge discounts.", List.of(MobEffects.HERO_OF_THE_VILLAGE), 4,
-                "Terrible luck with everything else.", List.of(MobEffects.UNLUCK), 2);
+                "Terrible luck with everything else.", List.of(MobEffects.UNLUCK), 0);
 
         add("Monk", "Balanced: a bit stronger, faster and healthier. Sneak to meditate and heal.", List.of(MobEffects.STRENGTH, MobEffects.SPEED, MobEffects.REGENERATION), 0,
                 "Fasting makes you hungry.", List.of(MobEffects.HUNGER), 0);
