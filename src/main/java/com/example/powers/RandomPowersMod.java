@@ -299,6 +299,10 @@ public class RandomPowersMod implements ModInitializer {
             }
         });
 
+        // Speedster: time stop and time travel.
+        ServerTickEvents.END_SERVER_TICK.register(this::tickSpeedsters);
+        net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents.SERVER_STOPPING.register(this::endTimeStop);
+
         // Speedster runs across water.
         ServerTickEvents.END_SERVER_TICK.register(server -> {
             if (!WORLD_EFFECTS) return;
@@ -330,6 +334,7 @@ public class RandomPowersMod implements ModInitializer {
         // On-hit passives.
         AttackEntityCallback.EVENT.register((player, world, hand, entity, hit) -> {
             if (!(player instanceof ServerPlayer sp)) return InteractionResult.PASS;
+            if (heldByTimeStop(sp)) return InteractionResult.FAIL;
             // Passives need a charged hit, so spam-clicking can't trigger them over and over.
             if (sp.isSpectator() || !(entity instanceof LivingEntity living) || !living.isAlive()
                     || sp.getAttackStrengthScale(0.5F) < 0.9F) return InteractionResult.PASS;
@@ -1504,8 +1509,8 @@ public class RandomPowersMod implements ModInitializer {
     private static final int[] EPIC_CHANCE = {1, 1, 1, 1};
 
     /** Rare rolls (id and percent chance). They are never part of the normal pool. */
-    private static final String[] RARE_IDS = {"dragon", "timelord", "tsundere"};
-    private static final int[] RARE_CHANCE = {3, 2, 3};
+    private static final String[] RARE_IDS = {"dragon", "timelord", "tsundere", "speedster"};
+    private static final int[] RARE_CHANCE = {3, 2, 3, 3};
 
     private static boolean isEpic(String id) {
         for (String epic : EPIC_IDS) {
@@ -1897,8 +1902,8 @@ public class RandomPowersMod implements ModInitializer {
     }
 
     private void registerAbilities() {
-        ability("speedster", "Overdrive: Speed IX, Haste V, Strength II, Resistance II and Jump Boost II for 12 seconds.", 20, (p, server) -> {
-            fx(p, MobEffects.SPEED, 12, 8);
+        ability("speedster", "Overdrive: Speed X, Haste V, Strength II, Resistance II and Jump Boost II for 12 seconds.", 20, (p, server) -> {
+            fx(p, MobEffects.SPEED, 12, 9);
             fx(p, MobEffects.HASTE, 12, 4);
             fx(p, MobEffects.STRENGTH, 12, 1);
             fx(p, MobEffects.RESISTANCE, 12, 1);
@@ -2148,7 +2153,7 @@ public class RandomPowersMod implements ModInitializer {
         for (int i = 0; i < EPIC_IDS.length; i++) {
             EPIC_CHANCE[i] = (int) setting("chance." + EPIC_IDS[i], 1, 0, 100);
         }
-        int[] rareDefaults = {3, 2, 3};
+        int[] rareDefaults = {3, 2, 3, 3};
         for (int i = 0; i < RARE_IDS.length; i++) {
             RARE_CHANCE[i] = (int) setting("chance." + RARE_IDS[i], rareDefaults[i], 0, 100);
         }
@@ -2167,7 +2172,7 @@ public class RandomPowersMod implements ModInitializer {
         lines.add("world_effects=true");
         lines.add("# Percent chance to roll each rare or epic power.");
         for (String id : EPIC_IDS) lines.add("chance." + id + "=1");
-        int[] rareDefaults = {3, 2, 3};
+        int[] rareDefaults = {3, 2, 3, 3};
         for (int i = 0; i < RARE_IDS.length; i++) lines.add("chance." + RARE_IDS[i] + "=" + rareDefaults[i]);
         lines.add("# Cooldowns in seconds for each power.");
         for (String id : powers.keySet()) {
@@ -2424,6 +2429,114 @@ public class RandomPowersMod implements ModInitializer {
                     if (slot < shown.size()) describePower(p, shown.get(slot));
                 }),
                 Component.literal("Powers: click one to read about it")));
+    }
+
+    // ============================================================ SPEEDSTER: time stop and time travel
+
+    private static final int TIME_STOP_TICKS = 8 * 20;
+    private static final int PAST_SECONDS = 180;
+    private static final int RUN_TICKS = 5 * 20;
+
+    private UUID timeStopper = null;
+    private int timeStopLeft = 0;
+    private final Map<UUID, Snapshot> heldPlayers = new HashMap<>();
+    private final Map<UUID, Deque<Snapshot>> speedPast = new HashMap<>();
+    private final Map<UUID, Integer> speedRun = new HashMap<>();
+    private final Map<UUID, Long> timeTravelReady = new HashMap<>();
+    private int pastClock = 0;
+
+    private boolean heldByTimeStop(ServerPlayer p) {
+        return timeStopper != null && !timeStopper.equals(p.getUUID());
+    }
+
+    private void startTimeStop(ServerPlayer p, MinecraftServer server) {
+        // If an operator already used /tick freeze, leave it alone.
+        if (server.tickRateManager().isFrozen()) return;
+        timeStopper = p.getUUID();
+        timeStopLeft = TIME_STOP_TICKS;
+        heldPlayers.clear();
+        server.tickRateManager().setFrozen(true);
+    }
+
+    private void endTimeStop(MinecraftServer server) {
+        if (timeStopper == null) return;
+        timeStopper = null;
+        heldPlayers.clear();
+        server.tickRateManager().setFrozen(false);
+    }
+
+    private void tickSpeedsters(MinecraftServer server) {
+        if (timeStopper != null) {
+            ServerPlayer flash = server.getPlayerList().getPlayer(timeStopper);
+            if (flash == null || !flash.isAlive() || !powerIdOf(flash).equals("speedster") || --timeStopLeft <= 0) {
+                endTimeStop(server);
+            } else {
+                // Frozen mobs never lose their hit immunity, so clear it to let every punch count.
+                for (LivingEntity e : everyone(flash, 8.0)) e.invulnerableTime = 0;
+                // The vanilla freeze doesn't stop players, so hold them in place.
+                for (ServerPlayer other : server.getPlayerList().getPlayers()) {
+                    if (other == flash || !other.isAlive() || other.isSpectator()) continue;
+                    Snapshot s = heldPlayers.computeIfAbsent(other.getUUID(), k -> new Snapshot(
+                            (ServerLevel) other.level(), other.getX(), other.getY(), other.getZ(), other.getHealth()));
+                    other.teleportTo(s.level(), s.x(), s.y(), s.z(), Set.of(), other.getYRot(), other.getXRot(), true);
+                    other.setDeltaMovement(Vec3.ZERO);
+                }
+            }
+        }
+
+        boolean secondPassed = ++pastClock >= 20;
+        if (secondPassed) pastClock = 0;
+        for (ServerPlayer p : server.getPlayerList().getPlayers()) {
+            UUID id = p.getUUID();
+            if (!powerIdOf(p).equals("speedster")) {
+                speedPast.remove(id);
+                speedRun.remove(id);
+                continue;
+            }
+            if (!p.isAlive() || p.isSpectator()) {
+                speedRun.remove(id);
+                continue;
+            }
+            Deque<Snapshot> past = speedPast.computeIfAbsent(id, k -> new ArrayDeque<>());
+            if (secondPassed) {
+                past.addLast(new Snapshot((ServerLevel) p.level(), p.getX(), p.getY(), p.getZ(), p.getHealth()));
+                while (past.size() > PAST_SECONDS) past.removeFirst();
+            }
+
+            MobEffectInstance speed = p.getEffect(MobEffects.SPEED);
+            boolean fastEnough = speed != null && speed.getAmplifier() >= 9 && p.isSprinting()
+                    && timeStopper == null && !passivesOff.contains(id)
+                    && System.currentTimeMillis() >= timeTravelReady.getOrDefault(id, 0L);
+            if (!fastEnough) {
+                speedRun.remove(id);
+                continue;
+            }
+            int ran = speedRun.merge(id, 1, Integer::sum);
+            ServerLevel level = (ServerLevel) p.level();
+            level.sendParticles(ParticleTypes.ELECTRIC_SPARK, p.getX(), p.getY() + 1.0, p.getZ(), 8, 0.4, 0.6, 0.4, 0.1);
+            if (past.size() < PAST_SECONDS) {
+                if (ran == 1) p.sendSystemMessage(Component.literal("\u00a77You need 3 minutes of past before you can run back into it."));
+                continue;
+            }
+            if (ran % 20 == 1 && ran < RUN_TICKS) {
+                p.sendSystemMessage(Component.literal("\u00a7eTime is bending... \u00a76" + (RUN_TICKS - ran + 19) / 20));
+            }
+            if (ran >= RUN_TICKS) timeTravel(p, past);
+        }
+    }
+
+    private void timeTravel(ServerPlayer p, Deque<Snapshot> past) {
+        Snapshot s = past.peekFirst();
+        ServerLevel fromLevel = (ServerLevel) p.level();
+        Vec3 from = p.position();
+        p.teleportTo(s.level(), s.x(), s.y(), s.z(), Set.of(), p.getYRot(), p.getXRot(), true);
+        if (s.health() > p.getHealth()) p.setHealth(Math.min(s.health(), p.getMaxHealth()));
+        fx(p, MobEffects.SLOW_FALLING, 3, 0);
+        rewindFx(p, fromLevel, from);
+        past.clear();
+        speedRun.remove(p.getUUID());
+        timeTravelReady.put(p.getUUID(), System.currentTimeMillis() + PAST_SECONDS * 1000L);
+        p.sendSystemMessage(Component.literal("\u00a76\u00a7lYou ran 3 minutes into the past!"));
     }
 
     // ============================================================ SPEEDSTER: running on water
@@ -3560,6 +3673,7 @@ public class RandomPowersMod implements ModInitializer {
     private final Map<UUID, Long> burnoutUntil = new HashMap<>();
 
     private boolean burnedOut(ServerPlayer p) {
+        if (heldByTimeStop(p)) return true; // frozen players can't use powers
         long left = burnoutUntil.getOrDefault(p.getUUID(), 0L) - System.currentTimeMillis();
         if (left <= 0) return false;
         p.sendSystemMessage(Component.literal(
@@ -4748,6 +4862,7 @@ public class RandomPowersMod implements ModInitializer {
 
     private InteractionResult useSpecialItem(net.minecraft.world.entity.player.Player player,
                                              net.minecraft.world.InteractionHand hand) {
+        if (player instanceof ServerPlayer sp && heldByTimeStop(sp)) return InteractionResult.FAIL;
         InteractionResult result = useRerollItem(player, hand);
         if (result != InteractionResult.PASS) return result;
         return useSkipItem(player, hand);
@@ -4889,11 +5004,8 @@ public class RandomPowersMod implements ModInitializer {
     // ------------------------------------------------------------- ultimates
 
     private void registerUltimates() {
-        ultimate("speedster", "Time Stop: everything within 20 blocks is frozen for 8 seconds while you get Speed X, Haste V, Strength III and Resistance II for 12 seconds.", 240, (p, server) -> {
-            for (LivingEntity e : nearby(p, 20.0)) {
-                fx(e, MobEffects.SLOWNESS, 8, 6);
-                fx(e, MobEffects.MINING_FATIGUE, 8, 3);
-            }
+        ultimate("speedster", "Time Stop: time itself stops for 8 seconds. Mobs, arrows, players and the world freeze, and only you can move. You get Speed X, Haste V, Strength III and Resistance II for 12 seconds.", 240, (p, server) -> {
+            startTimeStop(p, server);
             fx(p, MobEffects.SPEED, 12, 9);
             fx(p, MobEffects.HASTE, 12, 4);
             fx(p, MobEffects.STRENGTH, 12, 2);
@@ -5150,7 +5262,7 @@ public class RandomPowersMod implements ModInitializer {
     }
 
     private void registerPassiveTexts() {
-        passive("speedster", "Slipstream: sprinting gives you Speed VII, Haste IV, Jump Boost II and Resistance, and lets you run across water (it freezes into thin ice under your feet and melts again). Sprinting hits also hurt extra and slow the target.");
+        passive("speedster", "Slipstream: sprinting gives you Speed VII, Haste IV, Jump Boost II and Resistance, and lets you run across water (it freezes into thin ice under your feet and melts again). Sprint with Speed X (use /ability) for 5 seconds to run 3 minutes back in time (once every 3 minutes). Sprinting hits also hurt extra and slow the target.");
         passive("kangaroo", "Power Legs: while sprinting your jumps are even higher (Jump Boost VI).");
         passive("tank", "Armor Up: below half health you get Resistance II.");
         passive("cat_eyes", "Claws: your hits slow your prey for 3 seconds.");
@@ -5293,9 +5405,9 @@ public class RandomPowersMod implements ModInitializer {
     }
 
     private void registerPowers() {
-        add("Speedster", "The fastest thing alive. You run across water, hit like a truck at full sprint and fall from any height.",
+        add("Speedster", "RARE: The fastest thing alive. You stop time, run back into the past, run across water, hit like a truck at full sprint and fall from any height.",
                 List.of(MobEffects.SPEED), 3,
-                "All that running makes you hungry.", List.of(MobEffects.HUNGER), 0);
+                "No drawback.", List.of(), 0);
 
         add("Kangaroo", "Huge jumps and soft landings.", List.of(MobEffects.JUMP_BOOST, MobEffects.SLOW_FALLING), 3,
                 "All that bouncing makes you starving.", List.of(MobEffects.HUNGER), 0);
