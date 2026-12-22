@@ -305,13 +305,19 @@ public class RandomPowersMod implements ModInitializer {
 
         // Speedster runs across water.
         ServerTickEvents.END_SERVER_TICK.register(server -> {
+            clearWaterSteps(false);
             if (!WORLD_EFFECTS) return;
             for (ServerPlayer sp : server.getPlayerList().getPlayers()) {
-                if (!sp.isSprinting() || !sp.isAlive() || sp.isSpectator()) continue;
+                if (!sp.isAlive() || sp.isSpectator() || sp.isShiftKeyDown()) continue;
                 if (!powerIdOf(sp).equals("speedster") || passivesOff.contains(sp.getUUID())) continue;
-                waterRun((ServerLevel) sp.level(), sp);
+                ServerLevel level = (ServerLevel) sp.level();
+                // Sprint to get onto water; once you're on it you can also walk or stand.
+                Map<BlockPos, Integer> mine = waterSteps.get(level);
+                boolean onWater = mine != null && mine.containsKey(BlockPos.containing(sp.getX(), sp.getY() - 0.5, sp.getZ()));
+                if (sp.isSprinting() || onWater) waterRun(level, sp);
             }
         });
+        net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents.SERVER_STOPPING.register(server -> clearWaterSteps(true));
 
         // /power ui: run queued clicks, and draw cosmetic trails.
         ServerTickEvents.END_SERVER_TICK.register(server -> {
@@ -2539,35 +2545,54 @@ public class RandomPowersMod implements ModInitializer {
 
     // ============================================================ SPEEDSTER: running on water
 
+    /** Invisible footholds under Speedsters: block position -> ticks left. */
+    private final Map<ServerLevel, Map<BlockPos, Integer>> waterSteps = new HashMap<>();
+
     /**
-     * Turns water under (and just ahead of) a sprinting Speedster into frosted ice, the same block Frost Walker
-     * boots use. It melts back into water by itself, even if the server stops, so nothing is left behind.
+     * Puts invisible, water-filled barriers in the surface water under and ahead of a Speedster. It still
+     * looks like water, but you can walk on it. They turn back into normal water half a second after you leave.
      */
     private void waterRun(ServerLevel level, ServerPlayer p) {
         Vec3 look = p.getLookAngle();
         Vec3 dir = new Vec3(look.x, 0.0, look.z);
         double len = dir.length();
         dir = len < 0.01 ? Vec3.ZERO : dir.scale(1.0 / len);
-        boolean placed = false;
-        for (int k = 0; k <= 4; k += 2) {
+        int reach = p.isSprinting() ? 8 : 0;
+        boolean stepping = false;
+        for (int k = 0; k <= reach; k += 2) {
             BlockPos center = BlockPos.containing(p.getX() + dir.x * k, p.getY() - 0.5, p.getZ() + dir.z * k);
             for (int dx = -1; dx <= 1; dx++) {
                 for (int dz = -1; dz <= 1; dz++) {
                     BlockPos bp = center.offset(dx, 0, dz);
-                    if (bp.getY() >= p.getBlockY()) continue; // never freeze the water you are standing in
-                    net.minecraft.world.level.block.state.BlockState st = level.getBlockState(bp);
-                    if (!st.is(Blocks.WATER) || !st.getFluidState().isSource()) continue;
-                    if (!level.getBlockState(bp.above()).isAir()) continue;
-                    level.setBlockAndUpdate(bp, Blocks.FROSTED_ICE.defaultBlockState());
-                    level.scheduleTick(bp, Blocks.FROSTED_ICE, 60 + random.nextInt(60));
-                    placed = true;
+                    if (bp.getY() >= p.getBlockY()) continue; // never trap someone who is swimming
+                    Map<BlockPos, Integer> mine = waterSteps.computeIfAbsent(level, l -> new HashMap<>());
+                    if (!mine.containsKey(bp)) {
+                        net.minecraft.world.level.block.state.BlockState st = level.getBlockState(bp);
+                        if (!st.is(Blocks.WATER) || !st.getFluidState().isSource()) continue;
+                        if (!level.getBlockState(bp.above()).isAir()) continue;
+                        level.setBlockAndUpdate(bp, Blocks.BARRIER.defaultBlockState().setValue(
+                                net.minecraft.world.level.block.state.properties.BlockStateProperties.WATERLOGGED, true));
+                    }
+                    mine.put(bp.immutable(), 10);
+                    stepping = true;
                 }
             }
         }
-        if (placed) {
+        if (stepping && p.isSprinting()) {
             burst(level, ParticleTypes.SPLASH, p.getX(), p.getY() + 0.1, p.getZ(), 6, 0.4, 0.05);
-            burst(level, ParticleTypes.CLOUD, p.getX(), p.getY() + 0.1, p.getZ(), 2, 0.3, 0.02);
         }
+    }
+
+    private void clearWaterSteps(boolean all) {
+        waterSteps.forEach((level, steps) -> steps.entrySet().removeIf(step -> {
+            int left = step.getValue() - 1;
+            step.setValue(left);
+            if (!all && left > 0) return false;
+            if (level.getBlockState(step.getKey()).is(Blocks.BARRIER)) {
+                level.setBlockAndUpdate(step.getKey(), Blocks.WATER.defaultBlockState());
+            }
+            return true;
+        }));
     }
 
     // ============================================================ POWER UI (/power ui)
@@ -5260,7 +5285,7 @@ public class RandomPowersMod implements ModInitializer {
     }
 
     private void registerPassiveTexts() {
-        passive("speedster", "Slipstream: sprinting gives you Speed VII, Haste IV, Jump Boost II and Resistance, and lets you run across water (it freezes into thin ice under your feet and melts again). Sprint with Speed X (use /ability) for 5 seconds to run 3 minutes back in time (once every 3 minutes). Sprinting hits also hurt extra and slow the target.");
+        passive("speedster", "Slipstream: sprinting gives you Speed VII, Haste IV, Jump Boost II and Resistance, and lets you run across water (sprint onto it, then walk or stand on it; sneak to drop in). Sprint with Speed X (use /ability) for 5 seconds to run 3 minutes back in time (once every 3 minutes). Sprinting hits also hurt extra and slow the target.");
         passive("kangaroo", "Power Legs: while sprinting your jumps are even higher (Jump Boost VI).");
         passive("tank", "Armor Up: below half health you get Resistance II.");
         passive("cat_eyes", "Claws: your hits slow your prey for 3 seconds.");
