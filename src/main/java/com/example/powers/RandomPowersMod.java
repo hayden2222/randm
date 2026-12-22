@@ -299,6 +299,16 @@ public class RandomPowersMod implements ModInitializer {
             }
         });
 
+        // Speedster runs across water.
+        ServerTickEvents.END_SERVER_TICK.register(server -> {
+            if (!WORLD_EFFECTS) return;
+            for (ServerPlayer sp : server.getPlayerList().getPlayers()) {
+                if (!sp.isSprinting() || !sp.isAlive() || sp.isSpectator()) continue;
+                if (!powerIdOf(sp).equals("speedster") || passivesOff.contains(sp.getUUID())) continue;
+                waterRun((ServerLevel) sp.level(), sp);
+            }
+        });
+
         // /power ui: run queued clicks, and draw cosmetic trails.
         ServerTickEvents.END_SERVER_TICK.register(server -> {
             if (!uiLater.isEmpty()) {
@@ -331,6 +341,13 @@ public class RandomPowersMod implements ModInitializer {
             } else if (entity instanceof LivingEntity target) {
                 switch (id) {
                     case "cat_eyes" -> fx(target, MobEffects.SLOWNESS, 3, 0);
+                    case "speedster" -> {
+                        // Velocity Strike: a hit at full sprint lands like a truck.
+                        if (sp.isSprinting()) {
+                            target.addEffect(new MobEffectInstance(MobEffects.INSTANT_DAMAGE, 1, 0));
+                            fx(target, MobEffects.SLOWNESS, 2, 1);
+                        }
+                    }
                     case "spider" -> fx(target, MobEffects.POISON, 4, 0);
                     case "zombie" -> fx(target, MobEffects.HUNGER, 6, 1);
                     case "wizard" -> fx(target, MobEffects.GLOWING, 6, 0);
@@ -1703,8 +1720,10 @@ public class RandomPowersMod implements ModInitializer {
             }
             case "speedster" -> {
                 if (player.isSprinting()) {
-                    fx(player, MobEffects.SPEED, 3, 4);
-                    fx(player, MobEffects.HASTE, 3, 2);
+                    fx(player, MobEffects.SPEED, 3, 6);
+                    fx(player, MobEffects.HASTE, 3, 3);
+                    fx(player, MobEffects.JUMP_BOOST, 3, 1);
+                    fx(player, MobEffects.RESISTANCE, 3, 0);
                 }
             }
             case "cheetah" -> {
@@ -1878,9 +1897,12 @@ public class RandomPowersMod implements ModInitializer {
     }
 
     private void registerAbilities() {
-        ability("speedster", "Overdrive: Speed V and Haste III for 10 seconds.", 30, (p, server) -> {
-            fx(p, MobEffects.SPEED, 10, 4);
-            fx(p, MobEffects.HASTE, 10, 2);
+        ability("speedster", "Overdrive: Speed IX, Haste V, Strength II, Resistance II and Jump Boost II for 12 seconds.", 20, (p, server) -> {
+            fx(p, MobEffects.SPEED, 12, 8);
+            fx(p, MobEffects.HASTE, 12, 4);
+            fx(p, MobEffects.STRENGTH, 12, 1);
+            fx(p, MobEffects.RESISTANCE, 12, 1);
+            fx(p, MobEffects.JUMP_BOOST, 12, 1);
         });
 
         ability("kangaroo", "Mega Jump: giant jumps for 6 seconds, then you float down softly.", 30, (p, server) -> {
@@ -2402,6 +2424,39 @@ public class RandomPowersMod implements ModInitializer {
                     if (slot < shown.size()) describePower(p, shown.get(slot));
                 }),
                 Component.literal("Powers: click one to read about it")));
+    }
+
+    // ============================================================ SPEEDSTER: running on water
+
+    /**
+     * Turns water under (and just ahead of) a sprinting Speedster into frosted ice, the same block Frost Walker
+     * boots use. It melts back into water by itself, even if the server stops, so nothing is left behind.
+     */
+    private void waterRun(ServerLevel level, ServerPlayer p) {
+        Vec3 look = p.getLookAngle();
+        Vec3 dir = new Vec3(look.x, 0.0, look.z);
+        double len = dir.length();
+        dir = len < 0.01 ? Vec3.ZERO : dir.scale(1.0 / len);
+        boolean placed = false;
+        for (int k = 0; k <= 4; k += 2) {
+            BlockPos center = BlockPos.containing(p.getX() + dir.x * k, p.getY() - 0.5, p.getZ() + dir.z * k);
+            for (int dx = -1; dx <= 1; dx++) {
+                for (int dz = -1; dz <= 1; dz++) {
+                    BlockPos bp = center.offset(dx, 0, dz);
+                    if (bp.getY() >= p.getBlockY()) continue; // never freeze the water you are standing in
+                    net.minecraft.world.level.block.state.BlockState st = level.getBlockState(bp);
+                    if (!st.is(Blocks.WATER) || !st.getFluidState().isSource()) continue;
+                    if (!level.getBlockState(bp.above()).isAir()) continue;
+                    level.setBlockAndUpdate(bp, Blocks.FROSTED_ICE.defaultBlockState());
+                    level.scheduleTick(bp, Blocks.FROSTED_ICE, 60 + random.nextInt(60));
+                    placed = true;
+                }
+            }
+        }
+        if (placed) {
+            burst(level, ParticleTypes.SPLASH, p.getX(), p.getY() + 0.1, p.getZ(), 6, 0.4, 0.05);
+            burst(level, ParticleTypes.CLOUD, p.getX(), p.getY() + 0.1, p.getZ(), 2, 0.3, 0.02);
+        }
     }
 
     // ============================================================ POWER UI (/power ui)
@@ -4834,10 +4889,15 @@ public class RandomPowersMod implements ModInitializer {
     // ------------------------------------------------------------- ultimates
 
     private void registerUltimates() {
-        ultimate("speedster", "Time Stop: everything within 12 blocks is frozen for 5 seconds while you get Speed VI and Haste V for 10 seconds.", 300, (p, server) -> {
-            for (LivingEntity e : nearby(p, 12.0)) fx(e, MobEffects.SLOWNESS, 5, 6);
-            fx(p, MobEffects.SPEED, 10, 5);
-            fx(p, MobEffects.HASTE, 10, 4);
+        ultimate("speedster", "Time Stop: everything within 20 blocks is frozen for 8 seconds while you get Speed X, Haste V, Strength III and Resistance II for 12 seconds.", 240, (p, server) -> {
+            for (LivingEntity e : nearby(p, 20.0)) {
+                fx(e, MobEffects.SLOWNESS, 8, 6);
+                fx(e, MobEffects.MINING_FATIGUE, 8, 3);
+            }
+            fx(p, MobEffects.SPEED, 12, 9);
+            fx(p, MobEffects.HASTE, 12, 4);
+            fx(p, MobEffects.STRENGTH, 12, 2);
+            fx(p, MobEffects.RESISTANCE, 12, 1);
         });
 
         ultimate("kangaroo", "Sky High: giant jump boost for 10 seconds and slow falling for 40 seconds.", 300, (p, server) -> {
@@ -5090,7 +5150,7 @@ public class RandomPowersMod implements ModInitializer {
     }
 
     private void registerPassiveTexts() {
-        passive("speedster", "Slipstream: sprinting gives you Speed V and Haste III.");
+        passive("speedster", "Slipstream: sprinting gives you Speed VII, Haste IV, Jump Boost II and Resistance, and lets you run across water (it freezes into thin ice under your feet and melts again). Sprinting hits also hurt extra and slow the target.");
         passive("kangaroo", "Power Legs: while sprinting your jumps are even higher (Jump Boost VI).");
         passive("tank", "Armor Up: below half health you get Resistance II.");
         passive("cat_eyes", "Claws: your hits slow your prey for 3 seconds.");
@@ -5131,8 +5191,10 @@ public class RandomPowersMod implements ModInitializer {
     }
 
     private void registerBodies() {
-        body("speedster", "Slim and light on your feet.",
-                mod("speed", Attributes.MOVEMENT_SPEED, MULT, 0.25), mod("scale", Attributes.SCALE, MULT, -0.1));
+        body("speedster", "Slim, light and built for speed: fast even when walking, tougher than you look and no fall damage.",
+                mod("speed", Attributes.MOVEMENT_SPEED, MULT, 0.45), mod("scale", Attributes.SCALE, MULT, -0.1),
+                mod("health", Attributes.MAX_HEALTH, ADD, 6), mod("attack", Attributes.ATTACK_DAMAGE, ADD, 2),
+                mod("fall", Attributes.SAFE_FALL_DISTANCE, ADD, 30));
         body("kangaroo", "Strong legs: super jumps, no fall damage from short drops and a mean kick.",
                 mod("jump", Attributes.JUMP_STRENGTH, MULT, 0.5), mod("fall", Attributes.SAFE_FALL_DISTANCE, ADD, 5),
                 mod("health", Attributes.MAX_HEALTH, ADD, 4), mod("attack", Attributes.ATTACK_DAMAGE, ADD, 1));
@@ -5231,8 +5293,9 @@ public class RandomPowersMod implements ModInitializer {
     }
 
     private void registerPowers() {
-        add("Speedster", "You're way faster than everyone.", List.of(MobEffects.SPEED), 2,
-                "Your punches are weak.", List.of(MobEffects.WEAKNESS), 0);
+        add("Speedster", "The fastest thing alive. You run across water, hit like a truck at full sprint and fall from any height.",
+                List.of(MobEffects.SPEED), 3,
+                "All that running makes you hungry.", List.of(MobEffects.HUNGER), 0);
 
         add("Kangaroo", "Huge jumps and soft landings.", List.of(MobEffects.JUMP_BOOST, MobEffects.SLOW_FALLING), 3,
                 "All that bouncing makes you starving.", List.of(MobEffects.HUNGER), 0);
