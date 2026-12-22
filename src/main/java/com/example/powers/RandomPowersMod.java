@@ -2471,8 +2471,6 @@ public class RandomPowersMod implements ModInitializer {
             if (flash == null || !flash.isAlive() || !powerIdOf(flash).equals("speedster") || --timeStopLeft <= 0) {
                 endTimeStop(server);
             } else {
-                // Frozen mobs never lose their hit immunity, so clear it to let every punch count.
-                for (LivingEntity e : everyone(flash, 8.0)) e.invulnerableTime = 0;
                 // The vanilla freeze doesn't stop players, so hold them in place.
                 for (ServerPlayer other : server.getPlayerList().getPlayers()) {
                     if (other == flash || !other.isAlive() || other.isSpectator()) continue;
