@@ -1862,8 +1862,10 @@ public class RandomPowersMod implements ModInitializer {
 
     private static final int STAGE_TICKS = 30 * 60 * 20;
     private static final int TEEN_FLIGHT_TICKS = 2 * 60 * 20;
+    private static final int BABY_FLIGHT_TICKS = 10 * 20;
+    private static final int BABY_COOLDOWN_TICKS = 2 * 60 * 20;
 
-    /** Per Dragon: {ticks played as Dragon, teen flight ticks used}. */
+    /** Per Dragon: {ticks played as Dragon, flight ticks used, baby flight cooldown ticks left}. */
     private final Map<UUID, int[]> dragons = new HashMap<>();
 
     private void tickDragons(MinecraftServer server) {
@@ -1874,12 +1876,14 @@ public class RandomPowersMod implements ModInitializer {
                 continue;
             }
             if (!p.isAlive()) continue;
-            int[] d = dragons.computeIfAbsent(id, k -> new int[2]);
+            int[] d = dragons.computeIfAbsent(id, k -> new int[3]);
             int before = Math.min(2, d[0] / STAGE_TICKS);
             if (d[0] < 2 * STAGE_TICKS) d[0]++;
             int stage = Math.min(2, d[0] / STAGE_TICKS); // 0 baby, 1 teen, 2 adult
 
             if (stage > before) {
+                d[1] = 0; // a fresh set of wings at each new stage
+                d[2] = 0;
                 p.sendSystemMessage(Component.literal(stage == 1
                         ? "\u00a7d\u00a7lYou grew into a TEEN dragon! You can fly for 2 minutes."
                         : "\u00a75\u00a7lYou are an ADULT dragon! You can fly freely."));
@@ -1889,12 +1893,27 @@ public class RandomPowersMod implements ModInitializer {
             if (d[0] % 20 == 1 || stage > before) sizeDragon(p, stage);
             if (server.getTickCount() % 20 == 0 || stage > before) dragonEffects(p, stage);
 
+            if (stage == 0) {
+                // Baby: 10 seconds of flight, then a 2 minute cooldown.
+                if (d[2] > 0) {
+                    if (--d[2] == 0) {
+                        d[1] = 0;
+                        p.sendSystemMessage(Component.literal("\u00a7dYour little wings are rested!"));
+                    }
+                } else if (p.getAbilities().flying && !p.isCreative() && !p.isSpectator()) {
+                    if (++d[1] >= BABY_FLIGHT_TICKS) d[2] = BABY_COOLDOWN_TICKS;
+                    else if (d[1] % 10 == 1) {
+                        p.connection.send(new net.minecraft.network.protocol.game.ClientboundSetActionBarTextPacket(
+                                Component.literal("\u00a7dFlight: " + (BABY_FLIGHT_TICKS - d[1] + 19) / 20 + "s")));
+                    }
+                }
+            }
             if (stage == 1) {
                 if (p.getAbilities().flying && !p.isCreative() && !p.isSpectator()) d[1]++;
                 else if (p.onGround() && d[1] > 0) d[1]--; // rest on the ground to recharge
             }
             boolean canFly = !passivesOff.contains(id)
-                    && (stage == 2 || (stage == 1 && d[1] < TEEN_FLIGHT_TICKS
+                    && (stage == 2 || (stage == 0 && d[2] == 0) || (stage == 1 && d[1] < TEEN_FLIGHT_TICKS
                     // after running out, rest until there are 10 seconds of flight again
                     && (p.getAbilities().mayfly || d[1] <= TEEN_FLIGHT_TICKS - 200)));
             if (canFly) grantFlight(p);
@@ -1906,6 +1925,19 @@ public class RandomPowersMod implements ModInitializer {
                         Component.literal((left <= 10 ? "\u00a7cLAND NOW! " : "\u00a7d") + "Flight: " + left + "s")));
             }
         }
+    }
+
+    /** Lines for the power icon in /power ui. */
+    private void addDragonInfo(UUID id, List<Component> info) {
+        int[] d = dragons.getOrDefault(id, new int[3]);
+        int stage = Math.min(2, d[0] / STAGE_TICKS);
+        if (stage == 2) {
+            info.add(loreLine("\u00a75Stage: Adult (fully grown)"));
+            return;
+        }
+        int seconds = ((stage + 1) * STAGE_TICKS - d[0] + 19) / 20;
+        info.add(loreLine("\u00a7dStage: " + (stage == 0 ? "Baby" : "Teen")));
+        info.add(loreLine("\u00a7d" + (stage == 0 ? "Teen" : "Adult") + " in " + seconds / 60 + "m " + seconds % 60 + "s"));
     }
 
     private int dragonStage(ServerPlayer p) {
@@ -2425,7 +2457,8 @@ public class RandomPowersMod implements ModInitializer {
                     String[] parts = value.split(",");
                     if (parts.length < 2) continue;
                     dragons.put(UUID.fromString(key.substring(7)),
-                            new int[] {Integer.parseInt(parts[0]), Integer.parseInt(parts[1])});
+                            new int[] {Integer.parseInt(parts[0]), Integer.parseInt(parts[1]),
+                                    parts.length > 2 ? Integer.parseInt(parts[2]) : 0});
                 } else if (key.startsWith("ui.")) {
                     String[] parts = value.split(",");
                     if (parts.length < 4) continue;
@@ -2450,7 +2483,7 @@ public class RandomPowersMod implements ModInitializer {
         });
         stats.forEach((id, st) -> props.setProperty("stats." + id,
                 st.kills + "," + st.deaths + "," + st.abilities + "," + st.ultimates));
-        dragons.forEach((id, d) -> props.setProperty("dragon." + id, d[0] + "," + d[1]));
+        dragons.forEach((id, d) -> props.setProperty("dragon." + id, d[0] + "," + d[1] + "," + d[2]));
         Set<UUID> uiPlayers = new HashSet<>(passivesOff);
         uiPlayers.addAll(auraOff);
         uiPlayers.addAll(soundsOff);
@@ -2986,6 +3019,7 @@ public class RandomPowersMod implements ModInitializer {
         info.add(loreLine("\u00a76Level " + st.level + " \u00a77(" + st.xp + " xp)"));
         Body body = bodies.get(power.id());
         if (body != null) addWrapped(info, "\u00a7b", "Body: " + body.text());
+        if (power.id().equals("dragon")) addDragonInfo(id, info);
         icons.setItem(UI_POWER, uiIcon(isEpic(power.id()) ? Items.NETHER_STAR
                 : isRare(power.id()) ? Items.DIAMOND : Items.TOTEM_OF_UNDYING,
                 "\u00a7e\u00a7l" + power.name(), info));
@@ -5806,7 +5840,7 @@ public class RandomPowersMod implements ModInitializer {
                 "Everyone can see you coming: you glow.", List.of(MobEffects.GLOWING), 0);
 
         // ---- SPECIAL (rare 3% roll, or an operator can /power set <player> dragon) ----
-        add("Dragon", "SPECIAL: you start as a baby and grow every 30 minutes you play. Teens fly for 2 minutes, adults fly freely. Fireproof and strong. You start on a far-off End island, your hits set things on fire, and in the End you are unstoppable.",
+        add("Dragon", "SPECIAL: you start as a baby and grow every 30 minutes you play. Babies fly for 10 seconds, teens for 2 minutes, adults freely. Fireproof and strong. You start on a far-off End island, your hits set things on fire, and in the End you are unstoppable.",
                 List.of(MobEffects.FIRE_RESISTANCE), 1,
                 "Babies and teens are always hungry and clumsy with tools.", List.of(), 0);
     }
