@@ -672,6 +672,10 @@ public class RandomPowersMod implements ModInitializer {
                                         .executes(ctx -> giveSkip(ctx, ctx.getSource().getPlayerOrException()))
                                         .then(Commands.argument("player", EntityArgument.player())
                                                 .executes(ctx -> giveSkip(ctx, EntityArgument.getPlayer(ctx, "player"))))))
+                        // /power rewind  (operators): run back in time right now
+                        .then(Commands.literal("rewind")
+                                .requires(RandomPowersMod::isOp)
+                                .executes(ctx -> forceRewind(ctx.getSource().getPlayerOrException())))
                         // /power set <player> <power>  (operators)
                         .then(Commands.literal("set")
                                 .requires(RandomPowersMod::isOp)
@@ -1896,6 +1900,11 @@ public class RandomPowersMod implements ModInitializer {
             if (stage == 0) {
                 // Baby: 10 seconds of flight, then a 2 minute cooldown.
                 if (d[2] > 0) {
+                    if (d[2] % 10 == 0) {
+                        int left = (d[2] + 19) / 20;
+                        p.connection.send(new net.minecraft.network.protocol.game.ClientboundSetActionBarTextPacket(
+                                Component.literal(String.format("\u00a77Wings resting: %d:%02d", left / 60, left % 60))));
+                    }
                     if (--d[2] == 0) {
                         d[1] = 0;
                         p.sendSystemMessage(Component.literal("\u00a7dYour little wings are rested!"));
@@ -1934,6 +1943,11 @@ public class RandomPowersMod implements ModInitializer {
         if (stage == 2) {
             info.add(loreLine("\u00a75Stage: Adult (fully grown)"));
             return;
+        }
+        if (stage == 0) {
+            int rest = (d[2] + 19) / 20;
+            info.add(loreLine(d[2] > 0 ? String.format("\u00a7cFlight back in %d:%02d", rest / 60, rest % 60)
+                    : "\u00a7aFlight ready: " + (BABY_FLIGHT_TICKS - d[1] + 19) / 20 + "s"));
         }
         int seconds = ((stage + 1) * STAGE_TICKS - d[0] + 19) / 20;
         info.add(loreLine("\u00a7dStage: " + (stage == 0 ? "Baby" : "Teen")));
@@ -2678,10 +2692,7 @@ public class RandomPowersMod implements ModInitializer {
             int ran = speedRun.merge(id, 1, Integer::sum);
             ServerLevel level = (ServerLevel) p.level();
             level.sendParticles(ParticleTypes.ELECTRIC_SPARK, p.getX(), p.getY() + 1.0, p.getZ(), 8, 0.4, 0.6, 0.4, 0.1);
-            if (past.size() < PAST_SECONDS) {
-                if (ran == 1) p.sendSystemMessage(Component.literal("\u00a77You need 3 minutes of past before you can run back into it."));
-                continue;
-            }
+            if (past.isEmpty()) continue; // less than a second of past so far
             if (ran % 20 == 1 && ran < RUN_TICKS) {
                 p.sendSystemMessage(Component.literal("\u00a7eTime is bending... \u00a76" + (RUN_TICKS - ran + 19) / 20));
             }
@@ -2745,6 +2756,17 @@ public class RandomPowersMod implements ModInitializer {
     }
 
     private final Map<UUID, Cutscene> cutscenes = new HashMap<>();
+
+    private int forceRewind(ServerPlayer p) {
+        if (cutscenes.containsKey(p.getUUID())) return 0;
+        Deque<Snapshot> past = speedPast.get(p.getUUID());
+        if (!powerIdOf(p).equals("speedster") || past == null || past.isEmpty()) {
+            p.sendSystemMessage(Component.literal("\u00a7cYou need to be the Speedster (for at least a second) to do that."));
+            return 0;
+        }
+        startCutscene(p);
+        return 1;
+    }
 
     private void startCutscene(ServerPlayer p) {
         ServerLevel level = (ServerLevel) p.level();
@@ -2837,6 +2859,7 @@ public class RandomPowersMod implements ModInitializer {
 
     private void timeTravel(ServerPlayer p, Deque<Snapshot> past) {
         Snapshot s = past.peekFirst();
+        int went = past.size(); // one snapshot per second, at most 3 minutes
         ServerLevel fromLevel = (ServerLevel) p.level();
         Vec3 from = p.position();
         // Someone may have built here since, so move up until there's room to stand.
@@ -2859,7 +2882,7 @@ public class RandomPowersMod implements ModInitializer {
         past.clear();
         speedRun.remove(p.getUUID());
         timeTravelReady.put(p.getUUID(), System.currentTimeMillis() + PAST_SECONDS * 1000L);
-        p.sendSystemMessage(Component.literal("\u00a76\u00a7lYou ran 3 minutes into the past!"));
+        p.sendSystemMessage(Component.literal(String.format("\u00a76\u00a7lYou ran %d:%02d into the past!", went / 60, went % 60)));
     }
 
     // ============================================================ SPEEDSTER: running on water
@@ -5609,7 +5632,7 @@ public class RandomPowersMod implements ModInitializer {
     }
 
     private void registerPassiveTexts() {
-        passive("speedster", "Slipstream: sprinting gives you Speed VII, Haste IV, Jump Boost II and Resistance, and lets you run across water (sprint onto it, then walk or stand on it; sneak to drop in). Sprint into a wall to run up it. Sprint with Speed X (use /ability) for 5 seconds to run 3 minutes back in time (once every 3 minutes). Sprinting hits also hurt extra and slow the target.");
+        passive("speedster", "Slipstream: sprinting gives you Speed VII, Haste IV, Jump Boost II and Resistance, and lets you run across water (sprint onto it, then walk or stand on it; sneak to drop in). Sprint into a wall to run up it. Sprint with Speed X (use /ability) for 5 seconds to run up to 3 minutes back in time (once every 3 minutes). Sprinting hits also hurt extra and slow the target.");
         passive("kangaroo", "Power Legs: while sprinting your jumps are even higher (Jump Boost VI).");
         passive("tank", "Armor Up: below half health you get Resistance II.");
         passive("cat_eyes", "Claws: your hits slow your prey for 3 seconds.");
