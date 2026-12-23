@@ -299,9 +299,20 @@ public class RandomPowersMod implements ModInitializer {
             }
         });
 
+        net.fabricmc.fabric.api.event.player.PlayerBlockBreakEvents.BEFORE.register((level, player, pos, state, be) ->
+                !(player instanceof ServerPlayer sp && heldByTimeStop(sp)));
+        // Stops people taking the gear off the cutscene's armor stands.
+        net.fabricmc.fabric.api.event.player.UseEntityCallback.EVENT.register((player, level, hand, entity, hit) ->
+                cutscenes.values().stream().anyMatch(c -> c.ghost == entity || c.camera == entity)
+                        ? InteractionResult.FAIL : InteractionResult.PASS);
+
         // Speedster: time stop and time travel.
         ServerTickEvents.END_SERVER_TICK.register(this::tickSpeedsters);
         net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents.SERVER_STOPPING.register(this::endTimeStop);
+        net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents.SERVER_STOPPING.register(server -> {
+            cutscenes.values().forEach(c -> { c.ghost.discard(); c.camera.discard(); });
+            cutscenes.clear();
+        });
 
         // Speedster runs across water.
         ServerTickEvents.END_SERVER_TICK.register(server -> {
@@ -2462,16 +2473,24 @@ public class RandomPowersMod implements ModInitializer {
         timeStopLeft = TIME_STOP_TICKS;
         heldPlayers.clear();
         server.tickRateManager().setFrozen(true);
+        ServerLevel level = (ServerLevel) p.level();
+        sound(level, p.getX(), p.getY(), p.getZ(), SoundEvents.BEACON_DEACTIVATE, 2.0F, 0.5F);
+        burst(level, ParticleTypes.END_ROD, p.getX(), p.getY() + 1.0, p.getZ(), 120, 0.3, 0.6);
     }
 
     private void endTimeStop(MinecraftServer server) {
         if (timeStopper == null) return;
+        ServerPlayer flash = server.getPlayerList().getPlayer(timeStopper);
+        if (flash != null) {
+            sound((ServerLevel) flash.level(), flash.getX(), flash.getY(), flash.getZ(), SoundEvents.BEACON_ACTIVATE, 2.0F, 1.6F);
+        }
         timeStopper = null;
         heldPlayers.clear();
         server.tickRateManager().setFrozen(false);
     }
 
     private void tickSpeedsters(MinecraftServer server) {
+        tickCutscenes(server);
         if (timeStopper != null) {
             ServerPlayer flash = server.getPlayerList().getPlayer(timeStopper);
             if (flash == null || !flash.isAlive() || !powerIdOf(flash).equals("speedster") || --timeStopLeft <= 0) {
@@ -2492,6 +2511,8 @@ public class RandomPowersMod implements ModInitializer {
         if (secondPassed) pastClock = 0;
         for (ServerPlayer p : server.getPlayerList().getPlayers()) {
             UUID id = p.getUUID();
+            if (cutscenes.containsKey(id)) continue;
+            wallRun(p);
             if (!powerIdOf(p).equals("speedster")) {
                 speedPast.remove(id);
                 speedRun.remove(id);
@@ -2525,18 +2546,180 @@ public class RandomPowersMod implements ModInitializer {
             if (ran % 20 == 1 && ran < RUN_TICKS) {
                 p.sendSystemMessage(Component.literal("\u00a7eTime is bending... \u00a76" + (RUN_TICKS - ran + 19) / 20));
             }
-            if (ran >= RUN_TICKS) timeTravel(p, past);
+            if (ran >= RUN_TICKS) startCutscene(p);
         }
+    }
+
+    // ---- wall running
+
+    private final Map<UUID, Integer> sprintMemory = new HashMap<>();
+    private final Set<UUID> onWall = new java.util.HashSet<>();
+
+    /** Sprint into a wall while looking level or up to run up it. Sneak or look down to let go. */
+    private void wallRun(ServerPlayer p) {
+        UUID id = p.getUUID();
+        // The game stops your sprint when you hit a wall, so remember it for half a second.
+        if (p.isSprinting()) sprintMemory.put(id, 10);
+        else sprintMemory.computeIfPresent(id, (k, t) -> t > 1 ? t - 1 : null);
+
+        boolean climbing = powerIdOf(p).equals("speedster") && !passivesOff.contains(id)
+                && p.isAlive() && !p.isSpectator() && !p.isShiftKeyDown() && !heldByTimeStop(p)
+                && (onWall.contains(id) || sprintMemory.containsKey(id))
+                && p.getXRot() < 20 && facingWall(p);
+        if (climbing) {
+            onWall.add(id);
+            p.addEffect(new MobEffectInstance(MobEffects.LEVITATION, 6, 9, false, false));
+            ((ServerLevel) p.level()).sendParticles(ParticleTypes.ELECTRIC_SPARK,
+                    p.getX(), p.getY(), p.getZ(), 6, 0.2, 0.3, 0.2, 0.1);
+        } else if (onWall.remove(id)) {
+            p.removeEffect(MobEffects.LEVITATION);
+            if (!p.isShiftKeyDown() && p.getXRot() < 20 && !facingWall(p)) {
+                // Reached the top: hop forward onto the ledge.
+                double yaw = Math.toRadians(p.getYRot());
+                p.setDeltaMovement(-Math.sin(yaw) * 0.45, 0.35, Math.cos(yaw) * 0.45);
+                p.hurtMarked = true;
+            }
+            fx(p, MobEffects.SLOW_FALLING, 3, 0);
+        }
+    }
+
+    private boolean facingWall(ServerPlayer p) {
+        ServerLevel level = (ServerLevel) p.level();
+        double yaw = Math.toRadians(p.getYRot());
+        double x = p.getX() - Math.sin(yaw) * 0.7;
+        double z = p.getZ() + Math.cos(yaw) * 0.7;
+        for (double up : new double[] {0.2, 1.2}) {
+            BlockPos bp = BlockPos.containing(x, p.getY() + up, z);
+            if (!level.getBlockState(bp).getCollisionShape(level, bp).isEmpty()) return true;
+        }
+        return false;
+    }
+
+    // ---- time travel cutscene
+
+    private static final int CUTSCENE_TICKS = 100;
+
+    private static final class Cutscene {
+        net.minecraft.world.entity.decoration.ArmorStand ghost;
+        net.minecraft.world.entity.decoration.ArmorStand camera;
+        Vec3 center;
+        int age;
+    }
+
+    private final Map<UUID, Cutscene> cutscenes = new HashMap<>();
+
+    private void startCutscene(ServerPlayer p) {
+        ServerLevel level = (ServerLevel) p.level();
+        Cutscene c = new Cutscene();
+        c.center = p.position();
+        c.ghost = new net.minecraft.world.entity.decoration.ArmorStand(level, p.getX(), p.getY(), p.getZ());
+        c.ghost.setNoGravity(true);
+        c.ghost.setInvulnerable(true);
+        c.ghost.setShowArms(true);
+        ItemStack head = new ItemStack(net.minecraft.world.item.Items.PLAYER_HEAD);
+        head.set(net.minecraft.core.component.DataComponents.PROFILE,
+                net.minecraft.world.item.component.ResolvableProfile.createResolved(p.getGameProfile()));
+        c.ghost.setItemSlot(EquipmentSlot.HEAD, head);
+        c.ghost.setItemSlot(EquipmentSlot.CHEST, redLeather(net.minecraft.world.item.Items.LEATHER_CHESTPLATE));
+        c.ghost.setItemSlot(EquipmentSlot.LEGS, redLeather(net.minecraft.world.item.Items.LEATHER_LEGGINGS));
+        c.ghost.setItemSlot(EquipmentSlot.FEET, redLeather(net.minecraft.world.item.Items.LEATHER_BOOTS));
+        c.camera = new net.minecraft.world.entity.decoration.ArmorStand(level, p.getX(), p.getY() + 3, p.getZ());
+        c.camera.setNoGravity(true);
+        c.camera.setInvulnerable(true);
+        c.camera.setInvisible(true);
+        level.addFreshEntity(c.ghost);
+        level.addFreshEntity(c.camera);
+        cutscenes.put(p.getUUID(), c);
+        speedRun.remove(p.getUUID());
+        fx(p, MobEffects.RESISTANCE, 7, 4);
+        fx(p, MobEffects.INVISIBILITY, 6, 0);
+    }
+
+    private ItemStack redLeather(net.minecraft.world.item.Item item) {
+        ItemStack stack = new ItemStack(item);
+        stack.set(net.minecraft.core.component.DataComponents.DYED_COLOR,
+                new net.minecraft.world.item.component.DyedItemColor(0xCC1111));
+        return stack;
+    }
+
+    private void tickCutscenes(MinecraftServer server) {
+        cutscenes.entrySet().removeIf(entry -> {
+            Cutscene c = entry.getValue();
+            ServerPlayer p = server.getPlayerList().getPlayer(entry.getKey());
+            boolean stopped = p == null || !p.isAlive() || p.level() != c.ghost.level()
+                    || !powerIdOf(p).equals("speedster");
+            if (stopped || ++c.age > CUTSCENE_TICKS) {
+                if (p != null) p.connection.send(new net.minecraft.network.protocol.game.ClientboundSetCameraPacket(p));
+                c.ghost.discard();
+                c.camera.discard();
+                Deque<Snapshot> past = speedPast.get(entry.getKey());
+                if (!stopped && past != null && !past.isEmpty()) timeTravel(p, past);
+                return true;
+            }
+            // The ghost runs backwards around a circle, faster and faster.
+            double t = c.age / (double) CUTSCENE_TICKS;
+            double angle = -(t * 2 + t * t * 6) * Math.PI;
+            double x = c.center.x + Math.cos(angle) * 4;
+            double z = c.center.z + Math.sin(angle) * 4;
+            float yaw = (float) Math.toDegrees(angle) + 180f;
+            c.ghost.snapTo(x, c.center.y, z, yaw, 0f);
+            c.ghost.setYHeadRot(yaw);
+            float swing = (float) Math.sin(c.age * 1.6) * 60f;
+            c.ghost.setLeftLegPose(new net.minecraft.core.Rotations(swing, 0, 0));
+            c.ghost.setRightLegPose(new net.minecraft.core.Rotations(-swing, 0, 0));
+            c.ghost.setLeftArmPose(new net.minecraft.core.Rotations(-swing, 0, -5));
+            c.ghost.setRightArmPose(new net.minecraft.core.Rotations(swing, 0, 5));
+
+            // Camera trails behind the ghost, outside the circle and above it.
+            double back = angle + 0.7;
+            double camX = c.center.x + Math.cos(back) * 7;
+            double camZ = c.center.z + Math.sin(back) * 7;
+            double camY = c.center.y + 2.5;
+            double dx = x - camX, dz = z - camZ, dy = c.center.y + 1.2 - (camY + 1.7);
+            float camYaw = (float) Math.toDegrees(Math.atan2(-dx, dz));
+            float camPitch = (float) -Math.toDegrees(Math.atan2(dy, Math.sqrt(dx * dx + dz * dz)));
+            c.camera.snapTo(camX, camY, camZ, camYaw, camPitch);
+            c.camera.setYHeadRot(camYaw);
+            // Wait two ticks so the client knows about the camera before looking through it.
+            if (c.age == 3) p.connection.send(new net.minecraft.network.protocol.game.ClientboundSetCameraPacket(c.camera));
+
+            ServerLevel level = (ServerLevel) c.ghost.level();
+            if (c.age % Math.max(3, 12 - c.age / 10) == 0) {
+                sound(level, x, c.center.y, z, SoundEvents.FIREWORK_ROCKET_LAUNCH, 1.0F, 0.6F + c.age / 80.0F);
+            }
+            // A lightning streak behind the runner.
+            for (int k = 1; k <= 10; k++) {
+                double a = angle + k * 0.12;
+                level.sendParticles(ParticleTypes.END_ROD, c.center.x + Math.cos(a) * 4,
+                        c.center.y + 0.4 + (k % 3) * 0.4, c.center.z + Math.sin(a) * 4, 1, 0.05, 0.1, 0.05, 0.0);
+            }
+            level.sendParticles(ParticleTypes.ELECTRIC_SPARK, x, c.center.y + 1, z, 20, 0.3, 0.6, 0.3, 0.2);
+            level.sendParticles(ParticleTypes.PORTAL, c.center.x, c.center.y + 1, c.center.z, 30, 3.0, 1.0, 3.0, 0.5);
+            return false;
+        });
     }
 
     private void timeTravel(ServerPlayer p, Deque<Snapshot> past) {
         Snapshot s = past.peekFirst();
         ServerLevel fromLevel = (ServerLevel) p.level();
         Vec3 from = p.position();
-        p.teleportTo(s.level(), s.x(), s.y(), s.z(), Set.of(), p.getYRot(), p.getXRot(), true);
+        // Someone may have built here since, so move up until there's room to stand.
+        double y = s.y();
+        for (int up = 0; up < 64; up++) {
+            BlockPos feet = BlockPos.containing(s.x(), s.y() + up, s.z());
+            BlockPos head = feet.above();
+            if (s.level().getBlockState(feet).getCollisionShape(s.level(), feet).isEmpty()
+                    && s.level().getBlockState(head).getCollisionShape(s.level(), head).isEmpty()) {
+                y = s.y() + up;
+                break;
+            }
+        }
+        p.teleportTo(s.level(), s.x(), y, s.z(), Set.of(), p.getYRot(), p.getXRot(), true);
         if (s.health() > p.getHealth()) p.setHealth(Math.min(s.health(), p.getMaxHealth()));
         fx(p, MobEffects.SLOW_FALLING, 3, 0);
         rewindFx(p, fromLevel, from);
+        sound(s.level(), s.x(), y, s.z(), SoundEvents.ENDERMAN_TELEPORT, 1.5F, 0.6F);
+        burst(s.level(), ParticleTypes.ELECTRIC_SPARK, s.x(), y + 1.0, s.z(), 80, 0.4, 0.5);
         past.clear();
         speedRun.remove(p.getUUID());
         timeTravelReady.put(p.getUUID(), System.currentTimeMillis() + PAST_SECONDS * 1000L);
@@ -3707,6 +3890,7 @@ public class RandomPowersMod implements ModInitializer {
 
     private int useDomain(CommandContext<CommandSourceStack> ctx) throws CommandSyntaxException {
         ServerPlayer p = ctx.getSource().getPlayerOrException();
+        if (heldByTimeStop(p)) return 0;
         String id = powerIdOf(p);
         if (id.equals("sukuna")) return useUltimate(ctx);
         if (!id.equals("gojo")) {
@@ -5285,7 +5469,7 @@ public class RandomPowersMod implements ModInitializer {
     }
 
     private void registerPassiveTexts() {
-        passive("speedster", "Slipstream: sprinting gives you Speed VII, Haste IV, Jump Boost II and Resistance, and lets you run across water (sprint onto it, then walk or stand on it; sneak to drop in). Sprint with Speed X (use /ability) for 5 seconds to run 3 minutes back in time (once every 3 minutes). Sprinting hits also hurt extra and slow the target.");
+        passive("speedster", "Slipstream: sprinting gives you Speed VII, Haste IV, Jump Boost II and Resistance, and lets you run across water (sprint onto it, then walk or stand on it; sneak to drop in). Sprint into a wall to run up it. Sprint with Speed X (use /ability) for 5 seconds to run 3 minutes back in time (once every 3 minutes). Sprinting hits also hurt extra and slow the target.");
         passive("kangaroo", "Power Legs: while sprinting your jumps are even higher (Jump Boost VI).");
         passive("tank", "Armor Up: below half health you get Resistance II.");
         passive("cat_eyes", "Claws: your hits slow your prey for 3 seconds.");
