@@ -1,0 +1,12 @@
+{
+	"required": true,
+	"package": "com.example.powers.mixin",
+	"compatibilityLevel": "JAVA_25",
+	"client": [
+		"LivingEntityRenderStateMixin",
+		"LivingEntityRendererMixin"
+	],
+	"injectors": {
+		"defaultRequire": 1
+	}
+}

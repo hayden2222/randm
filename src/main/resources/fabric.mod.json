@@ -8,8 +8,10 @@
 	"license": "CC0-1.0",
 	"environment": "*",
 	"entrypoints": {
-		"main": ["com.example.powers.RandomPowersMod"]
+		"main": ["com.example.powers.RandomPowersMod"],
+		"client": ["com.example.powers.client.WallRunClient"]
 	},
+	"mixins": ["random_powers.mixins.json"],
 	"depends": {
 		"fabricloader": ">=0.20.1",
 		"minecraft": "~26.3",

@@ -2559,7 +2559,7 @@ public class RandomPowersMod implements ModInitializer {
     private final Map<UUID, Integer> sprintMemory = new HashMap<>();
     private final Set<UUID> onWall = new java.util.HashSet<>();
 
-    /** Sprint into a wall while looking level or up to run up it. Sneak or look down to let go. */
+    /** Sprint into a wall while looking level or up to run up it. Sneak or look down to let go (you fall normally). */
     private void wallRun(ServerPlayer p) {
         UUID id = p.getUUID();
         // The game stops your sprint when you hit a wall, so remember it for half a second.
@@ -2583,7 +2583,6 @@ public class RandomPowersMod implements ModInitializer {
                 p.setDeltaMovement(-Math.sin(yaw) * 0.45, 0.35, Math.cos(yaw) * 0.45);
                 p.connection.send(new net.minecraft.network.protocol.game.ClientboundSetEntityMotionPacket(p));
             }
-            fx(p, MobEffects.SLOW_FALLING, 3, 0);
         }
     }
 
