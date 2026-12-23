@@ -310,6 +310,9 @@ public class RandomPowersMod implements ModInitializer {
         ServerLivingEntityEvents.ALLOW_DAMAGE.register((entity, source, amount) ->
                 cutscenes.values().stream().noneMatch(c -> c.ghost == entity || c.camera == entity));
 
+        // Dragon: growing up and flying.
+        ServerTickEvents.END_SERVER_TICK.register(this::tickDragons);
+
         // Speedster: time stop and time travel.
         ServerTickEvents.END_SERVER_TICK.register(this::tickSpeedsters);
         net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents.SERVER_STOPPING.register(this::endTimeStop);
@@ -1624,7 +1627,7 @@ public class RandomPowersMod implements ModInitializer {
     private void clearEffects(ServerPlayer player, State state) {
         Power old = powers.get(state.powerId);
         if (old == null) return;
-        if (old.id().equals("ghost")) revokeFlight(player);
+        if (old.id().equals("ghost") || old.id().equals("dragon")) revokeFlight(player);
         if (old.id().equals("timelord")) history.remove(player.getUUID());
         redNextUse.remove(player.getUUID());
         pendingEnd.remove(player.getUUID());
@@ -1853,6 +1856,96 @@ public class RandomPowersMod implements ModInitializer {
             }
             default -> { }
         }
+    }
+
+    // -------------------------------------------------------------- dragon growth
+
+    private static final int STAGE_TICKS = 30 * 60 * 20;
+    private static final int TEEN_FLIGHT_TICKS = 2 * 60 * 20;
+
+    /** Per Dragon: {ticks played as Dragon, teen flight ticks used}. */
+    private final Map<UUID, int[]> dragons = new HashMap<>();
+
+    private void tickDragons(MinecraftServer server) {
+        for (ServerPlayer p : server.getPlayerList().getPlayers()) {
+            UUID id = p.getUUID();
+            if (!powerIdOf(p).equals("dragon")) {
+                dragons.remove(id); // a new Dragon always starts as a baby
+                continue;
+            }
+            if (!p.isAlive()) continue;
+            int[] d = dragons.computeIfAbsent(id, k -> new int[2]);
+            int before = Math.min(2, d[0] / STAGE_TICKS);
+            if (d[0] < 2 * STAGE_TICKS) d[0]++;
+            int stage = Math.min(2, d[0] / STAGE_TICKS); // 0 baby, 1 teen, 2 adult
+
+            if (stage > before) {
+                p.sendSystemMessage(Component.literal(stage == 1
+                        ? "\u00a7d\u00a7lYou grew into a TEEN dragon! You can fly for 2 minutes."
+                        : "\u00a75\u00a7lYou are an ADULT dragon! You can fly freely."));
+                sound((ServerLevel) p.level(), p.getX(), p.getY(), p.getZ(), SoundEvents.ENDER_DRAGON_GROWL, 1.5F, 1.0F);
+                savePlayerData();
+            }
+            if (d[0] % 20 == 1 || stage > before) sizeDragon(p, stage);
+            if (server.getTickCount() % 20 == 0 || stage > before) dragonEffects(p, stage);
+
+            if (stage == 1) {
+                if (p.getAbilities().flying && !p.isCreative() && !p.isSpectator()) d[1]++;
+                else if (p.onGround() && d[1] > 0) d[1]--; // rest on the ground to recharge
+            }
+            boolean canFly = !passivesOff.contains(id)
+                    && (stage == 2 || (stage == 1 && d[1] < TEEN_FLIGHT_TICKS
+                    // after running out, rest until there are 10 seconds of flight again
+                    && (p.getAbilities().mayfly || d[1] <= TEEN_FLIGHT_TICKS - 200)));
+            if (canFly) grantFlight(p);
+            else if (p.getAbilities().mayfly) revokeFlight(p);
+
+            if (stage == 1 && p.getAbilities().flying && d[0] % 10 == 0) {
+                int left = (TEEN_FLIGHT_TICKS - d[1]) / 20;
+                p.connection.send(new net.minecraft.network.protocol.game.ClientboundSetActionBarTextPacket(
+                        Component.literal((left <= 10 ? "\u00a7cLAND NOW! " : "\u00a7d") + "Flight: " + left + "s")));
+            }
+        }
+    }
+
+    private int dragonStage(ServerPlayer p) {
+        int[] d = dragons.get(p.getUUID());
+        return d == null ? 0 : Math.min(2, d[0] / STAGE_TICKS);
+    }
+
+    /** Short effects, refreshed every second, so they end soon after the power is lost. */
+    private void dragonEffects(ServerPlayer p, int stage) {
+        if (stage == 0) {
+            fx(p, MobEffects.SPEED, 3, 0);
+        } else {
+            fx(p, MobEffects.STRENGTH, 3, stage - 1);
+            fx(p, MobEffects.RESISTANCE, 3, stage - 1);
+            fx(p, MobEffects.SPEED, 3, stage - 1);
+        }
+        if (stage == 2) {
+            fx(p, MobEffects.REGENERATION, 3, 0);
+        } else {
+            fx(p, MobEffects.HUNGER, 3, 0);
+            fx(p, MobEffects.MINING_FATIGUE, 3, 0);
+        }
+    }
+
+    private void sizeDragon(ServerPlayer p, int stage) {
+        double[] scale = {-0.5, -0.1, 0.6};
+        double[] health = {0, 10, 20};
+        double[] attack = {1, 2, 4};
+        setDragonStat(p, "scale", Attributes.SCALE, MULT, scale[stage]);
+        setDragonStat(p, "health", Attributes.MAX_HEALTH, ADD, health[stage]);
+        setDragonStat(p, "attack", Attributes.ATTACK_DAMAGE, ADD, attack[stage]);
+        if (p.getHealth() > p.getMaxHealth()) p.setHealth(p.getMaxHealth());
+    }
+
+    private void setDragonStat(ServerPlayer p, String key, Holder<Attribute> attribute,
+                               AttributeModifier.Operation op, double amount) {
+        AttributeInstance inst = p.getAttribute(attribute);
+        if (inst == null) return;
+        Mod m = mod(key, attribute, op, amount);
+        inst.addOrUpdateTransientModifier(new AttributeModifier(m.id(), m.amount(), m.op()));
     }
 
     private static void grantFlight(ServerPlayer player) {
@@ -2099,14 +2192,17 @@ public class RandomPowersMod implements ModInitializer {
             p.sendSystemMessage(Component.literal("\u00a7dWild Card! \u00a77Three random effects!"));
         });
 
-        ability("dragon", "Dragon's Breath: sets everything within 8 blocks on fire and Weakens and Slows them, and you get Strength IV for 8 seconds. The ground within 8 blocks catches fire.", 40, (p, server) -> {
-            igniteGround((ServerLevel) p.level(), p.position(), 8.0, 30);
-            for (LivingEntity e : nearby(p, 8.0)) {
-                e.igniteForSeconds(8.0F);
-                fx(e, MobEffects.WEAKNESS, 8, 0);
-                fx(e, MobEffects.SLOWNESS, 8, 0);
+        ability("dragon", "Dragon's Breath: burns, Weakens and Slows everything nearby and gives you Strength. Bigger, longer and stronger each time you grow. Teens and adults also set the ground on fire.", 40, (p, server) -> {
+            int stage = dragonStage(p);
+            double radius = new double[] {4.0, 7.0, 11.0}[stage];
+            int seconds = new int[] {4, 7, 10}[stage];
+            if (stage > 0) igniteGround((ServerLevel) p.level(), p.position(), radius, 30);
+            for (LivingEntity e : nearby(p, radius)) {
+                e.igniteForSeconds(seconds);
+                fx(e, MobEffects.WEAKNESS, seconds, stage == 2 ? 1 : 0);
+                fx(e, MobEffects.SLOWNESS, seconds, stage == 2 ? 1 : 0);
             }
-            fx(p, MobEffects.STRENGTH, 8, 3);
+            fx(p, MobEffects.STRENGTH, seconds, stage + 1);
         });
     }
 
@@ -2325,6 +2421,11 @@ public class RandomPowersMod implements ModInitializer {
                     loaded.deaths = Integer.parseInt(parts[1]);
                     loaded.abilities = Integer.parseInt(parts[2]);
                     loaded.ultimates = Integer.parseInt(parts[3]);
+                } else if (key.startsWith("dragon.")) {
+                    String[] parts = value.split(",");
+                    if (parts.length < 2) continue;
+                    dragons.put(UUID.fromString(key.substring(7)),
+                            new int[] {Integer.parseInt(parts[0]), Integer.parseInt(parts[1])});
                 } else if (key.startsWith("ui.")) {
                     String[] parts = value.split(",");
                     if (parts.length < 4) continue;
@@ -2349,6 +2450,7 @@ public class RandomPowersMod implements ModInitializer {
         });
         stats.forEach((id, st) -> props.setProperty("stats." + id,
                 st.kills + "," + st.deaths + "," + st.abilities + "," + st.ultimates));
+        dragons.forEach((id, d) -> props.setProperty("dragon." + id, d[0] + "," + d[1]));
         Set<UUID> uiPlayers = new HashSet<>(passivesOff);
         uiPlayers.addAll(auraOff);
         uiPlayers.addAll(soundsOff);
@@ -5449,17 +5551,20 @@ public class RandomPowersMod implements ModInitializer {
             }
         });
 
-        ultimate("dragon", "Dragon's Wrath: sets everything within 15 blocks ablaze for 15 seconds and Weakens and Slows it, and you get Strength V, Resistance III, Regeneration III and Speed III for 20 seconds. The ground within 15 blocks catches fire.", 600, (p, server) -> {
-            igniteGround((ServerLevel) p.level(), p.position(), 15.0, 20);
-            for (LivingEntity e : nearby(p, 15.0)) {
-                e.igniteForSeconds(15.0F);
-                fx(e, MobEffects.WEAKNESS, 10, 0);
+        ultimate("dragon", "Dragon's Wrath: a huge burst of fire around you, plus Strength, Resistance, Regeneration and Speed. Grows from 8 blocks and 10 seconds as a baby to 18 blocks and 20 seconds as an adult.", 600, (p, server) -> {
+            int stage = dragonStage(p);
+            double radius = new double[] {8.0, 12.0, 18.0}[stage];
+            int seconds = new int[] {10, 15, 20}[stage];
+            igniteGround((ServerLevel) p.level(), p.position(), radius, 20);
+            for (LivingEntity e : nearby(p, radius)) {
+                e.igniteForSeconds(seconds);
+                fx(e, MobEffects.WEAKNESS, 10, stage == 2 ? 1 : 0);
                 fx(e, MobEffects.SLOWNESS, 10, 1);
             }
-            fx(p, MobEffects.STRENGTH, 20, 4);
-            fx(p, MobEffects.RESISTANCE, 20, 2);
-            fx(p, MobEffects.REGENERATION, 20, 2);
-            fx(p, MobEffects.SPEED, 20, 2);
+            fx(p, MobEffects.STRENGTH, seconds, new int[] {1, 2, 4}[stage]);
+            fx(p, MobEffects.RESISTANCE, seconds, stage);
+            fx(p, MobEffects.REGENERATION, seconds, stage);
+            fx(p, MobEffects.SPEED, seconds, stage);
         });
     }
 
@@ -5701,8 +5806,8 @@ public class RandomPowersMod implements ModInitializer {
                 "Everyone can see you coming: you glow.", List.of(MobEffects.GLOWING), 0);
 
         // ---- SPECIAL (rare 3% roll, or an operator can /power set <player> dragon) ----
-        add("Dragon", "SPECIAL: huge, fireproof and terrifyingly strong. You start on a far-off End island, your hits set things on fire, and in the End you are unstoppable.",
-                List.of(MobEffects.FIRE_RESISTANCE, MobEffects.STRENGTH, MobEffects.RESISTANCE, MobEffects.SLOW_FALLING), 1,
-                "A dragon's hunger is endless and your claws are clumsy tools.", List.of(MobEffects.HUNGER, MobEffects.MINING_FATIGUE), 0);
+        add("Dragon", "SPECIAL: you start as a baby and grow every 30 minutes you play. Teens fly for 2 minutes, adults fly freely. Fireproof and strong. You start on a far-off End island, your hits set things on fire, and in the End you are unstoppable.",
+                List.of(MobEffects.FIRE_RESISTANCE), 1,
+                "Babies and teens are always hungry and clumsy with tools.", List.of(), 0);
     }
 }
