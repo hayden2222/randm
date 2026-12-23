@@ -306,6 +306,10 @@ public class RandomPowersMod implements ModInitializer {
                 cutscenes.values().stream().anyMatch(c -> c.ghost == entity || c.camera == entity)
                         ? InteractionResult.FAIL : InteractionResult.PASS);
 
+        // The cutscene's armor stands can't be damaged, so their gear never drops.
+        ServerLivingEntityEvents.ALLOW_DAMAGE.register((entity, source, amount) ->
+                cutscenes.values().stream().noneMatch(c -> c.ghost == entity || c.camera == entity));
+
         // Speedster: time stop and time travel.
         ServerTickEvents.END_SERVER_TICK.register(this::tickSpeedsters);
         net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents.SERVER_STOPPING.register(this::endTimeStop);
@@ -2577,7 +2581,7 @@ public class RandomPowersMod implements ModInitializer {
                 // Reached the top: hop forward onto the ledge.
                 double yaw = Math.toRadians(p.getYRot());
                 p.setDeltaMovement(-Math.sin(yaw) * 0.45, 0.35, Math.cos(yaw) * 0.45);
-                p.hurtMarked = true;
+                p.connection.send(new net.minecraft.network.protocol.game.ClientboundSetEntityMotionPacket(p));
             }
             fx(p, MobEffects.SLOW_FALLING, 3, 0);
         }
@@ -2614,7 +2618,6 @@ public class RandomPowersMod implements ModInitializer {
         c.center = p.position();
         c.ghost = new net.minecraft.world.entity.decoration.ArmorStand(level, p.getX(), p.getY(), p.getZ());
         c.ghost.setNoGravity(true);
-        c.ghost.setInvulnerable(true);
         c.ghost.setShowArms(true);
         ItemStack head = new ItemStack(net.minecraft.world.item.Items.PLAYER_HEAD);
         head.set(net.minecraft.core.component.DataComponents.PROFILE,
@@ -2625,7 +2628,6 @@ public class RandomPowersMod implements ModInitializer {
         c.ghost.setItemSlot(EquipmentSlot.FEET, redLeather(net.minecraft.world.item.Items.LEATHER_BOOTS));
         c.camera = new net.minecraft.world.entity.decoration.ArmorStand(level, p.getX(), p.getY() + 3, p.getZ());
         c.camera.setNoGravity(true);
-        c.camera.setInvulnerable(true);
         c.camera.setInvisible(true);
         level.addFreshEntity(c.ghost);
         level.addFreshEntity(c.camera);
