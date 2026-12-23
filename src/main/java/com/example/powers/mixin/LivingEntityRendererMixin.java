@@ -33,6 +33,6 @@ public class LivingEntityRendererMixin {
         if (!((WallRunState) state).randomPowers$isWallRunning()) return;
         // Move the feet onto the wall, then tip the body so the wall is the "floor".
         poseStack.translate(0.0F, 0.9F, -0.3F);
-        poseStack.mulPose(Axis.XP.rotationDegrees(90.0F));
+                poseStack.rotate(Axis.XP, (float) (Math.PI / 2.0));
     }
 }
