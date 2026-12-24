@@ -85,7 +85,7 @@ import net.minecraft.world.phys.Vec3;
  *    particle trail, and use your ability or ultimate with one click.
  *  - Operators can /power reroll and /power set.
  *  - Every power has its own particles, sounds and animations (see "particles, sounds & animations").
- *  - Ghosts are fully invisible: they can wear armor, but other players never see it
+ *  - Ghosts are fully invisible: they can't wear armor (it slips into their inventory)
  *    (see mixin/ClientboundSetEquipmentPacketMixin).
  */
 public class RandomPowersMod implements ModInitializer {
@@ -200,8 +200,12 @@ public class RandomPowersMod implements ModInitializer {
             if (!alive) player.setHealth(player.getMaxHealth());
         });
 
-        ServerPlayConnectionEvents.DISCONNECT.register((handler, server) ->
-                pendingTitle.remove(handler.getPlayer().getUUID()));
+        ServerPlayConnectionEvents.DISCONNECT.register((handler, server) -> {
+            UUID gone = handler.getPlayer().getUUID();
+            pendingTitle.remove(gone);
+            history.remove(gone); // no rewinding to before you logged out
+            mandomPast.remove(gone);
+        });
 
         ServerPlayConnectionEvents.JOIN.register((handler, sender, server) -> {
             ServerPlayer player = handler.getPlayer();
@@ -564,6 +568,7 @@ public class RandomPowersMod implements ModInitializer {
         // Phoenix: a deadly hit revives you in flames, once every 5 minutes.
         ServerLivingEntityEvents.ALLOW_DEATH.register((entity, source, amount) -> {
             if (!(entity instanceof ServerPlayer sp) || !powerIdOf(sp).equals("phoenix") || passivesOff.contains(sp.getUUID())) return true;
+            if (source.is(net.minecraft.tags.DamageTypeTags.BYPASSES_INVULNERABILITY)) return true; // /kill and the void still work
             long now = System.currentTimeMillis();
             if (now < phoenixReady.getOrDefault(sp.getUUID(), 0L)) return true;
             phoenixReady.put(sp.getUUID(), now + 5 * 60 * 1000L);
@@ -580,6 +585,7 @@ public class RandomPowersMod implements ModInitializer {
         // Timelord: a deadly hit rewinds time 10 seconds, once every 4 minutes.
         ServerLivingEntityEvents.ALLOW_DEATH.register((entity, source, amount) -> {
             if (!(entity instanceof ServerPlayer sp) || !powerIdOf(sp).equals("timelord") || passivesOff.contains(sp.getUUID())) return true;
+            if (source.is(net.minecraft.tags.DamageTypeTags.BYPASSES_INVULNERABILITY)) return true; // /kill and the void still work
             long now = System.currentTimeMillis();
             if (now < timelordReady.getOrDefault(sp.getUUID(), 0L)) return true;
             ServerLevel rewindFrom = (ServerLevel) sp.level();
@@ -1350,6 +1356,7 @@ public class RandomPowersMod implements ModInitializer {
         Deque<List<Moment>> past = mandomPast.get(p.getUUID());
         if (past == null || past.isEmpty()) {
             p.sendSystemMessage(Component.literal("\u00a77Your watch needs a moment."));
+            nextUse.remove(p.getUUID()); // nothing happened, so no cooldown
             return;
         }
         for (Moment m : past.peekFirst()) {
@@ -2332,7 +2339,7 @@ public class RandomPowersMod implements ModInitializer {
                     MobEffects.ABSORPTION, MobEffects.NIGHT_VISION));
             Collections.shuffle(pool, random);
             for (int i = 0; i < 4; i++) fx(p, pool.get(i), 25, 1);
-            p.sendSystemMessage(Component.literal("\u00a7dWild Card! \u00a77Three random effects!"));
+            p.sendSystemMessage(Component.literal("\u00a7dWild Card! \u00a77Four random effects!"));
         });
 
         ability("dragon", "Dragon's Breath: burns, Weakens and Slows everything nearby and gives you Strength. Bigger, longer and stronger each time you grow. Teens and adults also set the ground on fire.", 40, (p, server) -> {
@@ -2356,7 +2363,7 @@ public class RandomPowersMod implements ModInitializer {
         if (!p.isAlive()) return;
         Deque<Snapshot> q = history.computeIfAbsent(p.getUUID(), k -> new ArrayDeque<>());
         q.addLast(new Snapshot((ServerLevel) p.level(), p.getX(), p.getY(), p.getZ(), p.getHealth()));
-        while (q.size() > 10) q.removeFirst();
+        while (q.size() > 11) q.removeFirst();
     }
 
     /** Timelord: jump back in time by roughly this many seconds. Returns false if there is no past yet. */
@@ -2364,7 +2371,7 @@ public class RandomPowersMod implements ModInitializer {
         Deque<Snapshot> q = history.get(p.getUUID());
         if (q == null || q.isEmpty()) return false;
         List<Snapshot> list = new ArrayList<>(q);
-        Snapshot s = list.get(Math.max(0, list.size() - secondsBack));
+        Snapshot s = list.get(Math.max(0, list.size() - 1 - secondsBack));
         p.teleportTo(s.level(), s.x(), s.y(), s.z(), Set.of(), p.getYRot(), p.getXRot(), true);
         if (s.health() > p.getHealth()) p.setHealth(Math.min(s.health(), p.getMaxHealth()));
         fx(p, MobEffects.SLOW_FALLING, 3, 0);
@@ -5400,6 +5407,11 @@ public class RandomPowersMod implements ModInitializer {
             double y = start.y + look.y * i;
             double z = start.z + look.z * i;
             BlockPos feet = BlockPos.containing(x, y, z);
+            // Looking slightly down used to hit the floor at once: slide along it instead.
+            if (look.y < 0 && !level.getBlockState(feet).getCollisionShape(level, feet).isEmpty()) {
+                y = by;
+                feet = BlockPos.containing(x, y, z);
+            }
             BlockPos head = feet.above();
             if (!level.getBlockState(feet).getCollisionShape(level, feet).isEmpty()
                     || !level.getBlockState(head).getCollisionShape(level, head).isEmpty()) {
@@ -5473,7 +5485,7 @@ public class RandomPowersMod implements ModInitializer {
             history.remove(player.getUUID());
             server.getPlayerList().broadcastSystemMessage(Component.literal(
                     "\u00a7b\u00a7lTIME ITSELF BENDS! \u00a7r\u00a73" + player.getName().getString()
-                            + " \u00a7bis now a Timelord!"), false);
+                            + " \u00a7bis now a Time Lord!"), false);
             return;
         }
         if (!power.id().equals("dragon")) return;
@@ -5886,7 +5898,9 @@ public class RandomPowersMod implements ModInitializer {
     private void add(String name, String upside, List<Holder<MobEffect>> buffs, int buffAmp,
                      String downside, List<Holder<MobEffect>> debuffs, int debuffAmp) {
         String id = name.toLowerCase().replace(' ', '_');
-        powers.put(id, new Power(id, name, upside, buffs, buffAmp, downside, debuffs, debuffAmp));
+        // Shown as "Time Lord"; the id stays "timelord" so saved data still works.
+        String shown = id.equals("timelord") ? "Time Lord" : name;
+        powers.put(id, new Power(id, shown, upside, buffs, buffAmp, downside, debuffs, debuffAmp));
     }
 
     private void registerPowers() {
@@ -5916,7 +5930,7 @@ public class RandomPowersMod implements ModInitializer {
         add("Wolverine", "You heal constantly, and every kill heals you more.", List.of(MobEffects.REGENERATION), 1,
                 "Healing takes all your strength.", List.of(MobEffects.WEAKNESS), 0);
 
-        add("Ghost", "Nobody can see you, and you can FLY (only Ghost can).", List.of(MobEffects.INVISIBILITY), 0,
+        add("Ghost", "Nobody can see you, and you can FLY.", List.of(MobEffects.INVISIBILITY), 0,
                 "Too spooky for armor: Ghosts can't wear any.", List.of(), 0);
 
         add("Lucky Charm", "Great loot luck, and you move and mine faster.",
