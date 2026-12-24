@@ -310,6 +310,25 @@ public class RandomPowersMod implements ModInitializer {
         ServerLivingEntityEvents.ALLOW_DAMAGE.register((entity, source, amount) ->
                 cutscenes.values().stream().noneMatch(c -> c.ghost == entity || c.camera == entity));
 
+        // Extra effects for Merchant and Turtle, refreshed every second.
+        ServerTickEvents.END_SERVER_TICK.register(server -> {
+            if (server.getTickCount() % 20 != 0) return;
+            for (ServerPlayer p : server.getPlayerList().getPlayers()) {
+                if (powerIdOf(p).equals("merchant")) {
+                    fx(p, MobEffects.SPEED, 3, 1);
+                    fx(p, MobEffects.RESISTANCE, 3, 0);
+                } else if (powerIdOf(p).equals("turtle")) {
+                    fx(p, MobEffects.STRENGTH, 3, 1);
+                }
+            }
+        });
+
+        // Timelord: remember the last 6 seconds of all players and nearby creatures for Mandom.
+        ServerTickEvents.END_SERVER_TICK.register(this::recordMandom);
+
+        // /power ui: live timers.
+        ServerTickEvents.END_SERVER_TICK.register(this::refreshOpenUis);
+
         // Dragon: growing up and flying.
         ServerTickEvents.END_SERVER_TICK.register(this::tickDragons);
 
@@ -1293,6 +1312,84 @@ public class RandomPowersMod implements ModInitializer {
     }
 
     /** Timelord: a clock hand spins backwards while you snap back through time. */
+    // -------------------------------------------------------------- Mandom (Timelord)
+
+    private record Moment(LivingEntity entity, ServerLevel level, Vec3 pos, float yaw, float pitch, float health) {}
+
+    /** Timelord -> the last 6 seconds, four frames a second. */
+    private final Map<UUID, Deque<List<Moment>>> mandomPast = new HashMap<>();
+
+    private void recordMandom(MinecraftServer server) {
+        if (server.getTickCount() % 5 != 0 || server.tickRateManager().isFrozen()) return;
+        for (ServerPlayer p : server.getPlayerList().getPlayers()) {
+            if (!powerIdOf(p).equals("timelord") || !p.isAlive()) {
+                mandomPast.remove(p.getUUID());
+                continue;
+            }
+            List<Moment> frame = new ArrayList<>();
+            frame.add(moment(p));
+            // every player on the server, at any distance and in any dimension
+            for (ServerPlayer other : server.getPlayerList().getPlayers()) {
+                if (other != p && other.isAlive()) frame.add(moment(other));
+            }
+            // plus the other creatures within 48 blocks of the Timelord
+            for (LivingEntity e : everyone(p, 48.0)) {
+                if (!(e instanceof ServerPlayer)) frame.add(moment(e));
+            }
+            Deque<List<Moment>> past = mandomPast.computeIfAbsent(p.getUUID(), k -> new ArrayDeque<>());
+            past.addLast(frame);
+            while (past.size() > 25) past.removeFirst();
+        }
+    }
+
+    private Moment moment(LivingEntity e) {
+        return new Moment(e, (ServerLevel) e.level(), e.position(), e.getYRot(), e.getXRot(), e.getHealth());
+    }
+
+    private void mandom(ServerPlayer p) {
+        Deque<List<Moment>> past = mandomPast.get(p.getUUID());
+        if (past == null || past.isEmpty()) {
+            p.sendSystemMessage(Component.literal("\u00a77Your watch needs a moment."));
+            return;
+        }
+        for (Moment m : past.peekFirst()) {
+            LivingEntity e = m.entity();
+            if (e.isRemoved() || !e.isAlive() || e.isSpectator()) continue; // the dead stay dead
+            e.teleportTo(m.level(), m.pos().x, m.pos().y, m.pos().z, Set.of(), m.yaw(), m.pitch(), true);
+            e.setDeltaMovement(Vec3.ZERO);
+            e.setHealth(Math.min(m.health(), e.getMaxHealth()));
+            if (e instanceof ServerPlayer other) {
+                other.sendSystemMessage(Component.literal("\u00a76\u00a7lMandom! \u00a77Time went back 6 seconds."));
+                sound(m.level(), m.pos().x, m.pos().y, m.pos().z, SoundEvents.BEACON_DEACTIVATE, 1.0F, 1.8F);
+            }
+            burst(m.level(), ParticleTypes.ENCHANT, m.pos().x, m.pos().y + 1.0, m.pos().z, 25, 0.4, 0.5);
+        }
+        past.clear();
+    }
+
+    private void quickDraw(ServerPlayer p) {
+        ServerLevel level = (ServerLevel) p.level();
+        Vec3 eye = p.getEyePosition();
+        Vec3 look = p.getLookAngle();
+        LivingEntity target = null;
+        double best = 30.0;
+        for (LivingEntity e : nearby(p, 30.0)) {
+            Vec3 to = e.position().add(0.0, e.getBbHeight() / 2.0, 0.0).subtract(eye);
+            double distance = to.length();
+            if (distance < best && to.normalize().dot(look) > 0.97 && p.hasLineOfSight(e)) {
+                target = e;
+                best = distance;
+            }
+        }
+        double reach = target == null ? 30.0 : best;
+        for (double d = 1.0; d < reach; d += 0.5) {
+            Vec3 at = eye.add(look.scale(d));
+            level.sendParticles(ParticleTypes.CRIT, at.x, at.y - 0.2, at.z, 1, 0.0, 0.0, 0.0, 0.0);
+        }
+        sound(level, p.getX(), p.getY(), p.getZ(), SoundEvents.FIREWORK_ROCKET_BLAST, 2.0F, 0.7F);
+        if (target != null) target.hurtServer(level, level.damageSources().indirectMagic(p, p), 16.0F);
+    }
+
     private void rewindFx(ServerPlayer sp, ServerLevel fromLevel, Vec3 from) {
         ServerLevel level = (ServerLevel) sp.level();
         sound(level, sp.getX(), sp.getY(), sp.getZ(), SoundEvents.BEACON_DEACTIVATE, 1.2F, 2.0F);
@@ -2686,7 +2783,8 @@ public class RandomPowersMod implements ModInitializer {
                     && timeStopper == null && !passivesOff.contains(id)
                     && System.currentTimeMillis() >= timeTravelReady.getOrDefault(id, 0L);
             if (!fastEnough) {
-                speedRun.remove(id);
+                // A small bump shouldn't restart the whole run: lose progress slowly instead.
+                speedRun.computeIfPresent(id, (k, v) -> v > 3 && speed != null ? v - 3 : null);
                 continue;
             }
             int ran = speedRun.merge(id, 1, Integer::sum);
@@ -3013,6 +3111,16 @@ public class RandomPowersMod implements ModInitializer {
         return stack;
     }
 
+    /** A clock showing the seconds left (up to 64) while cooling down, otherwise the normal icon. */
+    private static ItemStack cooldownIcon(net.minecraft.world.level.ItemLike item, String name,
+                                          List<Component> lore, Long ready) {
+        long left = ready == null ? 0 : (ready - System.currentTimeMillis() + 999) / 1000;
+        if (left <= 0) return uiIcon(item, name, lore);
+        ItemStack stack = uiIcon(Items.CLOCK, name, lore);
+        stack.setCount((int) Math.min(64, left));
+        return stack;
+    }
+
     private static ItemStack toggleIcon(boolean on, net.minecraft.world.level.ItemLike onItem,
                                         net.minecraft.world.level.ItemLike offItem, String label, String detail) {
         List<Component> lore = new ArrayList<>();
@@ -3033,7 +3141,7 @@ public class RandomPowersMod implements ModInitializer {
         State st = states.get(id);
         Power power = st == null ? null : powers.get(st.powerId);
         if (power == null) return;
-        for (int i = 0; i < MENU_SIZE; i++) icons.setItem(i, uiIcon(Items.PAPER, " ", List.of()));
+        for (int i = 0; i < MENU_SIZE; i++) icons.setItem(i, uiIcon(Items.IRON_BARS, " ", List.of()));
 
         // Your power
         List<Component> info = new ArrayList<>();
@@ -3043,6 +3151,13 @@ public class RandomPowersMod implements ModInitializer {
         Body body = bodies.get(power.id());
         if (body != null) addWrapped(info, "\u00a7b", "Body: " + body.text());
         if (power.id().equals("dragon")) addDragonInfo(id, info);
+        if (power.id().equals("speedster")) {
+            Deque<Snapshot> past = speedPast.get(id);
+            int stored = past == null ? 0 : past.size();
+            long wait = (timeTravelReady.getOrDefault(id, 0L) - System.currentTimeMillis() + 999) / 1000;
+            info.add(loreLine(wait > 0 ? String.format("\u00a7cTime travel in %d:%02d", wait / 60, wait % 60)
+                    : String.format("\u00a7aTime travel ready: %d:%02d back", stored / 60, stored % 60)));
+        }
         icons.setItem(UI_POWER, uiIcon(isEpic(power.id()) ? Items.NETHER_STAR
                 : isRare(power.id()) ? Items.DIAMOND : Items.TOTEM_OF_UNDYING,
                 "\u00a7e\u00a7l" + power.name(), info));
@@ -3070,7 +3185,7 @@ public class RandomPowersMod implements ModInitializer {
             abilityLore.add(loreLine(ready != null && ready > System.currentTimeMillis()
                     ? "\u00a7cReady in " + timeLeft(ready) : "\u00a7aReady! Click to use."));
         }
-        icons.setItem(UI_ABILITY, uiIcon(Items.BLAZE_ROD, "\u00a7eAbility", abilityLore));
+        icons.setItem(UI_ABILITY, cooldownIcon(Items.BLAZE_ROD, "\u00a7eAbility", abilityLore, nextUse.get(id)));
 
         Ultimate ult = ultimates.get(power.id());
         List<Component> ultLore = new ArrayList<>();
@@ -3082,7 +3197,7 @@ public class RandomPowersMod implements ModInitializer {
             ultLore.add(loreLine(ready != null && ready > System.currentTimeMillis()
                     ? "\u00a7cReady in " + timeLeft(ready) : "\u00a7aReady! Click to use."));
         }
-        icons.setItem(UI_ULT, uiIcon(Items.END_CRYSTAL, "\u00a7cUltimate", ultLore));
+        icons.setItem(UI_ULT, cooldownIcon(Items.END_CRYSTAL, "\u00a7cUltimate", ultLore, ultNextUse.get(id)));
 
         Stats mine = statsOf(id);
         icons.setItem(UI_STATS, uiIcon(Items.NAME_TAG, "\u00a76Your stats", List.of(
@@ -3121,7 +3236,23 @@ public class RandomPowersMod implements ModInitializer {
                 (containerId, inventory, player) -> new PowerMenu(containerId, inventory, icons,
                         slot -> clickUi(p, icons, slot)),
                 Component.literal("Your Power")));
+        openUis.put(p.getUUID(), new OpenUi(p.containerMenu, icons));
         return 1;
+    }
+
+    private record OpenUi(Object menu, net.minecraft.world.SimpleContainer icons) {}
+
+    private final Map<UUID, OpenUi> openUis = new HashMap<>();
+
+    /** Redraws open menus every second so the timers count down. */
+    private void refreshOpenUis(MinecraftServer server) {
+        if (server.getTickCount() % 20 != 0) return;
+        openUis.entrySet().removeIf(entry -> {
+            ServerPlayer p = server.getPlayerList().getPlayer(entry.getKey());
+            if (p == null || p.containerMenu != entry.getValue().menu()) return true;
+            fillUi(p, entry.getValue().icons());
+            return false;
+        });
     }
 
     private void clickUi(ServerPlayer p, net.minecraft.world.SimpleContainer icons, int slot) {
@@ -3743,24 +3874,8 @@ public class RandomPowersMod implements ModInitializer {
                 mod("speed", Attributes.MOVEMENT_SPEED, MULT, 0.15), mod("attack_speed", Attributes.ATTACK_SPEED, ADD, 1.0),
                 mod("health", Attributes.MAX_HEALTH, ADD, 4), mod("scale", Attributes.SCALE, MULT, 0.05));
         passive("timelord", "Temporal Shield: a deadly hit rewinds time 10 seconds, restoring your position and full health (once every 4 minutes). Taking damage gives you Speed IV for 3 seconds, and your hits slow targets' time (Slowness II and Weakness for 4 seconds).");
-        ability("timelord", "Rewind: snap back to where you were 5 seconds ago, and get your health back if it was higher then.", 30, (p, server) -> {
-            if (rewind(p, 5)) {
-                p.sendSystemMessage(Component.literal("\u00a7bRewind! \u00a77Back 5 seconds."));
-            } else {
-                p.sendSystemMessage(Component.literal("\u00a77Not enough time has passed to rewind."));
-            }
-        });
-        ultimate("timelord", "Time Lock: everything within 20 blocks is frozen in time (Slowness VII, Weakness III and Mining Fatigue III) for 8 seconds, while you get Speed V, Haste V, Strength III and Regeneration III for 10 seconds.", 600, (p, server) -> {
-            for (LivingEntity e : nearby(p, 20.0)) {
-                fx(e, MobEffects.SLOWNESS, 8, 6);
-                fx(e, MobEffects.WEAKNESS, 8, 2);
-                fx(e, MobEffects.MINING_FATIGUE, 8, 2);
-            }
-            fx(p, MobEffects.SPEED, 10, 4);
-            fx(p, MobEffects.HASTE, 10, 4);
-            fx(p, MobEffects.STRENGTH, 10, 2);
-            fx(p, MobEffects.REGENERATION, 10, 2);
-        });
+        ability("timelord", "Mandom: turn the hands of your watch and time rewinds 6 seconds for every player on the server and every creature within 48 blocks. Positions and health go back.", 12, (p, server) -> mandom(p));
+        ultimate("timelord", "Quick Draw: a duel shot at whoever is in your crosshair within 30 blocks, dealing 8 hearts of magic damage.", 120, (p, server) -> quickDraw(p));
     }
 
     // ------------------------------------------------------------------ gojo
@@ -5785,8 +5900,9 @@ public class RandomPowersMod implements ModInitializer {
         add("Tank", "Extra hearts and damage resistance.", List.of(MobEffects.HEALTH_BOOST, MobEffects.RESISTANCE), 2,
                 "You move like a boulder.", List.of(MobEffects.SLOWNESS), 0);
 
-        add("Cat Eyes", "You see perfectly in the dark.", List.of(MobEffects.NIGHT_VISION), 0,
-                "Paws can't hold a pickaxe well.", List.of(MobEffects.MINING_FATIGUE), 0);
+        add("Cat Eyes", "You see perfectly in the dark, run fast and jump high.",
+                List.of(MobEffects.NIGHT_VISION, MobEffects.SPEED, MobEffects.JUMP_BOOST), 1,
+                "No drawback.", List.of(), 0);
 
         add("Aquaman", "Breathe underwater and swim like a dolphin. In water you get stronger and heal.", List.of(MobEffects.WATER_BREATHING, MobEffects.DOLPHINS_GRACE), 0,
                 "Dry land makes you weak.", List.of(MobEffects.WEAKNESS), 0);
@@ -5803,8 +5919,9 @@ public class RandomPowersMod implements ModInitializer {
         add("Ghost", "Nobody can see you, and you can FLY (only Ghost can).", List.of(MobEffects.INVISIBILITY), 0,
                 "Too spooky for armor: Ghosts can't wear any.", List.of(), 0);
 
-        add("Lucky Charm", "Better loot luck.", List.of(MobEffects.LUCK), 2,
-                "Luck has no time for hard work.", List.of(MobEffects.MINING_FATIGUE), 0);
+        add("Lucky Charm", "Great loot luck, and you move and mine faster.",
+                List.of(MobEffects.LUCK, MobEffects.SPEED, MobEffects.HASTE), 1,
+                "No drawback.", List.of(), 0);
 
         // ---- new powers ----
         add("Cheetah", "Absurdly fast.", List.of(MobEffects.SPEED), 3,
@@ -5819,8 +5936,9 @@ public class RandomPowersMod implements ModInitializer {
         add("Berserker", "Hit like a truck. Every kill pumps you up, and at low health you go into a Last Stand rage.", List.of(MobEffects.STRENGTH), 2,
                 "Rage blurs your vision.", List.of(MobEffects.NAUSEA), 0);
 
-        add("Turtle", "Very tough and you can breathe underwater.", List.of(MobEffects.RESISTANCE, MobEffects.WATER_BREATHING), 2,
-                "Very, very slow.", List.of(MobEffects.SLOWNESS), 2);
+        add("Turtle", "Very tough, hits hard and you can breathe underwater.",
+                List.of(MobEffects.RESISTANCE, MobEffects.WATER_BREATHING), 2,
+                "A bit slow.", List.of(MobEffects.SLOWNESS), 0);
 
         add("Plant", "Never hungry, slowly heal, and rain makes you regenerate.", List.of(MobEffects.SATURATION, MobEffects.REGENERATION), 0,
                 "Frail and floppy.", List.of(MobEffects.WEAKNESS), 0);
@@ -5828,8 +5946,9 @@ public class RandomPowersMod implements ModInitializer {
         add("Phoenix", "Fireproof, you heal, and you rise from the ashes: a deadly hit revives you in flames (once every 5 minutes).", List.of(MobEffects.FIRE_RESISTANCE, MobEffects.REGENERATION), 0,
                 "Wings are bad at digging.", List.of(MobEffects.MINING_FATIGUE), 0);
 
-        add("Merchant", "Villagers give you huge discounts.", List.of(MobEffects.HERO_OF_THE_VILLAGE), 4,
-                "Terrible luck with everything else.", List.of(MobEffects.UNLUCK), 0);
+        add("Merchant", "Villagers give you huge discounts, and you're quick and tough.",
+                List.of(MobEffects.HERO_OF_THE_VILLAGE), 4,
+                "No drawback.", List.of(), 0);
 
         add("Monk", "Balanced: a bit stronger, faster and healthier. Sneak to meditate and heal.", List.of(MobEffects.STRENGTH, MobEffects.SPEED, MobEffects.REGENERATION), 0,
                 "Fasting makes you hungry.", List.of(MobEffects.HUNGER), 0);
@@ -5840,8 +5959,9 @@ public class RandomPowersMod implements ModInitializer {
                 List.of(MobEffects.STRENGTH, MobEffects.NIGHT_VISION, MobEffects.SPEED), 0,
                 "You thirst for blood: you're constantly hungry.", List.of(MobEffects.HUNGER), 2);
 
-        add("Wizard", "Lucky and sharp-eyed.", List.of(MobEffects.LUCK, MobEffects.NIGHT_VISION), 1,
-                "Frail old bones.", List.of(MobEffects.WEAKNESS), 0);
+        add("Wizard", "Lucky, sharp-eyed and protected by magic.",
+                List.of(MobEffects.LUCK, MobEffects.NIGHT_VISION, MobEffects.RESISTANCE), 1,
+                "No drawback.", List.of(), 0);
 
         add("Spider", "Quick and sneaky, and you hop up ledges.",
                 List.of(MobEffects.SPEED, MobEffects.JUMP_BOOST, MobEffects.NIGHT_VISION), 0,
@@ -5850,8 +5970,9 @@ public class RandomPowersMod implements ModInitializer {
         add("Ninja", "Silent and fast: great speed and jumps.", List.of(MobEffects.SPEED, MobEffects.JUMP_BOOST), 1,
                 "Always on the move: you burn food fast.", List.of(MobEffects.HUNGER), 1);
 
-        add("Angel", "Float down softly and slowly regenerate.", List.of(MobEffects.SLOW_FALLING, MobEffects.REGENERATION), 0,
-                "Too gentle to fight: weak punches.", List.of(MobEffects.WEAKNESS), 0);
+        add("Angel", "Float down softly, regenerate, and move quickly under heaven's protection.",
+                List.of(MobEffects.SLOW_FALLING, MobEffects.REGENERATION, MobEffects.RESISTANCE, MobEffects.SPEED), 0,
+                "No drawback.", List.of(), 0);
 
         add("Enderman", "Fast, tall and you can blink forward.", List.of(MobEffects.SPEED, MobEffects.JUMP_BOOST), 0,
                 "Long skinny arms: your punches are weak.", List.of(MobEffects.WEAKNESS), 0);
@@ -5859,8 +5980,9 @@ public class RandomPowersMod implements ModInitializer {
         add("Zombie", "Rotten but tough: resistance and strength.", List.of(MobEffects.RESISTANCE, MobEffects.STRENGTH), 0,
                 "Shambling and always hungry.", List.of(MobEffects.SLOWNESS, MobEffects.HUNGER), 0);
 
-        add("Jester", "Fortune favors fools: you're very lucky.", List.of(MobEffects.LUCK), 2,
-                "Everyone can see you coming: you glow.", List.of(MobEffects.GLOWING), 0);
+        add("Jester", "Fortune favors fools: you're very lucky, quick and bouncy.",
+                List.of(MobEffects.LUCK, MobEffects.SPEED, MobEffects.JUMP_BOOST), 1,
+                "No drawback.", List.of(), 0);
 
         // ---- SPECIAL (rare 3% roll, or an operator can /power set <player> dragon) ----
         add("Dragon", "SPECIAL: you start as a baby and grow every 30 minutes you play. Babies fly for 10 seconds, teens for 2 minutes, adults freely. Fireproof and strong. You start on a far-off End island, your hits set things on fire, and in the End you are unstoppable.",
